@@ -55,3 +55,9 @@ mods/**/jsconfig.json
 mods/**/gpui-kit.d.ts
 **/__pycache__/**
 *.pyc
+
+!programs.json
+!scripts/
+!scripts/**
+!mods/resume-restore/
+!mods/resume-restore/**

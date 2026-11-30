@@ -1,0 +1,12 @@
+{
+    "programs": {
+        "cursor": {
+            "run": [
+                "pwsh",
+                "-NoProfile",
+                "-File",
+                "C:\\Users\\honjayt\\.config\\herdr-app\\scripts\\agent-start.ps1"
+            ]
+        }
+    }
+}
