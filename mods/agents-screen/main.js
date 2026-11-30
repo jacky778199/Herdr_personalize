@@ -1243,8 +1243,7 @@ export default class Agents extends View {
           open ? this.folded.add(a.address) : this.folded.delete(a.address);
           cx.notify();
         })
-        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
-        .when(!open, (el) => el.child(String(subs.length)));
+        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none());
     };
 
     // Read the pane snapshot once: every host read copies the whole list into JS.
@@ -1273,7 +1272,6 @@ export default class Agents extends View {
       const cwd = paneByTerminal.get(a.address)?.cwd || termByAddr.get(a.address)?.cwd || "";
       const folder = folderName(cwd) || projects[a.space]?.label || a.space_name || "";
       const meta = folder ? `${machine} \u00b7 ${folder}` : machine;
-      const explicitProj = fullProjectLabels.get(a.address)?.project;
       if (collapsed) {
         return h_flex()
           .id(`ag-${a.address}`)
@@ -1322,13 +1320,16 @@ export default class Agents extends View {
         })
         .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
       const primaryTitle = more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
-      return v_flex()
+      // One line: name, then the machine (only where no project header already says it), the
+      // fold chevron, hover actions or the time, and the status. Folder and machine go in the tooltip.
+      return h_flex()
         .id(`ag-${a.address}`)
         .px(8)
-        .py(4)
+        .h(28)
         .flex_none()
         .rounded(8)
-        .gap(1)
+        .items_center()
+        .gap(6)
         .bg(a.focused ? t.selected : withAlpha(t.raised, "55"))
         .border(1)
         .border_color(a.focused ? t.border : withAlpha(t.border, "66"))
@@ -1346,29 +1347,22 @@ export default class Agents extends View {
         })
         .child(
           div()
-            .w_full()
+            .id(`ag-name-${a.address}`)
+            .flex_1()
             .min_w(0)
             .truncate()
             .text_size(12.5)
             .text_color(idle ? t.muted : t.foreground)
+            .tooltip(meta)
             .child(primaryTitle),
         )
-        .child(
-          h_flex()
-            .w_full()
-            .min_w(0)
-            .items_center()
-            .gap(6)
-            .text_size(11)
-            .child(div().min_w(0).truncate().text_color(t.dim).child(meta))
-            .child(div().flex_1())
-            .when(subs.length > 0, (el) => el.child(fold(a, subs)))
-            .when(this.hovered === a.address, (el) => el.child(h_flex().gap(2).items_center().child(setProjBtn).child(pin)))
-            .when(this.hovered !== a.address && Boolean(when), (el) =>
-              el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))),
-            )
-            .child(this.status(t, a, true)),
-        );
+        .when(!byProject, (el) => el.child(div().flex_none().max_w(80).truncate().text_size(10.5).text_color(t.dim).child(machine)))
+        .when(subs.length > 0, (el) => el.child(fold(a, subs)))
+        .when(this.hovered === a.address, (el) => el.child(h_flex().gap(2).items_center().child(setProjBtn).child(pin)))
+        .when(this.hovered !== a.address && Boolean(when), (el) =>
+          el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))),
+        )
+        .child(this.status(t, a, true));
     };
 
     // Groups in list order: spaces, priority sections, or projects.
