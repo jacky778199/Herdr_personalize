@@ -23,6 +23,7 @@ import {
   writeTextFile,
   notify,
 } from "herdr";
+import { initTed, loadTed, renderTedSection } from "./ted_view.js";
 
 const AGENT_CHOICES = [
   { id: "agy", label: "AGY", argv: ["agy"] },
@@ -357,6 +358,7 @@ export default class IssuePanel extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.isDetail = p.mode === "detail";
+    this.isTeam = p.page === "team";
     this.cwd = p.cwd || detectWorkspace().cwd;
     this.selectedIssueId = p.issueId ?? null;
     this.data = null;
@@ -399,9 +401,16 @@ export default class IssuePanel extends View {
       return;
     }
 
+    initTed(this);
     if (!checking()) {
       this.loadWorkspace(cx);
-      this.ensureWatcher(cx);
+      if (!this.isTeam) {
+        loadTed(this, cx);
+        cx.timer.every(8000, (cx) => {
+          if (window()?.active) loadTed(this, cx);
+        });
+      }
+      if (this.isTeam) this.ensureWatcher(cx);
       cx.timer.every(3000, (cx) => this.tick(cx));
     }
   }
@@ -416,12 +425,20 @@ export default class IssuePanel extends View {
       this.loadWorkspace(cx);
       return;
     }
+    if (this.isTeam) {
+      const picked = shared?.("issue-panel.selected");
+      if (picked && picked !== this.selectedIssueId) {
+        this.selectedIssueId = picked;
+        this.loadWorkspace(cx);
+        return;
+      }
+    }
     const sig = this.computeAgentSig();
     if (sig !== this._agentSig) {
       this._agentSig = sig;
       cx.notify();
     }
-    this.autoSwitchSlots();
+    if (this.isTeam) this.autoSwitchSlots();
   }
 
   stageKey() {
@@ -559,6 +576,7 @@ export default class IssuePanel extends View {
   }
 
   loadWorkspace(cx) {
+    if (!this.isTeam) return;
     if (this.loading) return;
     if (!this.cwd) {
       this.cwd = detectWorkspace().cwd;
@@ -596,8 +614,10 @@ export default class IssuePanel extends View {
             this.lastSyncAt = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
             this.error = null;
             this.ensureWatcher(cx);
-            this.checkBreaker(cx);
-            this.loadPushInfo(cx);
+            if (this.isTeam) {
+              this.checkBreaker(cx);
+              this.loadPushInfo(cx);
+            }
           } else {
             this.error = parsed?.error || "解析 Issue 狀態失敗";
           }
@@ -1367,7 +1387,7 @@ export default class IssuePanel extends View {
 
   renderPushCard(cur, t) {
     const info = this.pushInfo;
-    if (cur.status !== "DONE" || !info) return null;
+    if (cur.status !== "DONE" || !info) return div();
     const res = this.pushResult;
     return v_flex()
       .p(9)
@@ -1752,8 +1772,8 @@ export default class IssuePanel extends View {
               .items_center()
               .flex_1()
               .min_w(0)
-              .child(svg("mods/issue-panel/icons/issue.svg").size(15).flex_none().text_color(t.accent))
-              .child(div().font_semibold().text_size(13).flex_none().child("Issue"))
+              .child(svg(this.isTeam ? "mods/issue-panel/icons/team.svg" : "mods/issue-panel/icons/issue.svg").size(15).flex_none().text_color(t.accent))
+              .child(div().font_semibold().text_size(13).flex_none().child(this.isTeam ? "TEAM" : "Issue"))
               .child(
                 div()
                   .px(5)
@@ -1789,7 +1809,10 @@ export default class IssuePanel extends View {
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
                   .tooltip("重新掃描 .ai_team")
-                  .on_click((_e, cx) => this.loadWorkspace(cx))
+                  .on_click((_e, cx) => {
+                    this.loadWorkspace(cx);
+                    loadTed(this, cx);
+                  })
                   .child(svg("mods/cursor-usage/icons/refresh.svg").size(13))
               )
               .child(
@@ -1811,7 +1834,7 @@ export default class IssuePanel extends View {
           )
       )
       // Issue Switcher Bar (when multiple issues exist)
-      .when(issues.length > 0, (el) =>
+      .when(this.isTeam && issues.length > 0, (el) =>
         el.child(
           h_flex()
             .px(10)
@@ -1841,6 +1864,7 @@ export default class IssuePanel extends View {
                   .on_click((_e, cx) => {
                     if (this.selectedIssueId === item.id) return;
                     this.selectedIssueId = item.id;
+                    setShared("issue-panel.selected", item.id);
                     this.loadWorkspace(cx);
                   })
                   .child(`#${item.id}${warn ? " !" : ""}`);
@@ -1885,7 +1909,7 @@ export default class IssuePanel extends View {
                     .child("請先聚焦或開啟一個工作區")
                 )
               )
-              .when(!this.error && Boolean(this.cwd) && !cur, (el) =>
+              .when(this.isTeam && !this.error && Boolean(this.cwd) && !cur, (el) =>
                 el.child(
                   v_flex()
                     .p(14)
@@ -1903,8 +1927,9 @@ export default class IssuePanel extends View {
                     )
                 )
               )
+              .when(!this.isTeam, (el) => el.child(renderTedSection(this)))
               // 3-Pane Workspace Builder & Agent Slot Connector
-              .when(Boolean(this.cwd), (el) =>
+              .when(this.isTeam && Boolean(this.cwd), (el) =>
                 el.child(
                   v_flex()
                     .p(9)
@@ -2074,8 +2099,111 @@ export default class IssuePanel extends View {
                     )
                 )
               )
-              // Team Crew (only team agents, grouped by team and collapsible)
-              .when(Boolean(this.cwd), (el) =>
+              // Team / Agents Live Status (TEAM page only)
+              .when(this.isTeam, (el) =>
+                el
+                  .child(
+                    v_flex()
+                      .p(9)
+                      .gap(6)
+                      .rounded(7)
+                      .bg(t.surface)
+                      .border(1)
+                      .border_color(t.border)
+                      .child(
+                        h_flex()
+                          .justify_between()
+                          .items_center()
+                          .child(div().font_semibold().text_size(11.5).child("組員即時狀態"))
+                          .child(div().text_size(10).text_color(t.dim).child(`${activeAgents.length} 運作中`))
+                      )
+                      .children(
+                        ["lead", "inv", "dev", "qa", "rel"].map((role) => {
+                          const rs = roleState(role);
+                          const started = Boolean(rs.term);
+                          return h_flex()
+                            .id(`issue-role-${role}`)
+                            .px(7)
+                            .py(4)
+                            .gap(6)
+                            .rounded(5)
+                            .bg(t.chrome)
+                            .border(1)
+                            .border_color(t.border)
+                            .items_center()
+                            .justify_between()
+                            .when(started, (r) =>
+                              r
+                                .cursor_pointer()
+                                .hover((x) => x.bg(t.hover))
+                                .on_click(() => run("pane.focus", { terminal: rs.term.address }))
+                            )
+                            .child(
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .child(div().size(6).rounded(3).flex_none().bg(started ? agentDotColor(rs.status, t) : t.chrome).border(1).border_color(t.dim))
+                                .child(div().text_size(11).text_color(t.foreground).child(role))
+                            )
+                            .child(
+                              started
+                                ? div().flex_none().text_size(10).text_color(t.dim).child(ROLE_AGENT_STATE[rs.status] || rs.status)
+                                : div()
+                                    .id(`issue-role-start-${role}`)
+                                    .flex_none()
+                                    .px(6)
+                                    .py(1)
+                                    .rounded(4)
+                                    .border(1)
+                                    .border_color(t.accent + "66")
+                                    .text_size(10)
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .hover((x) => x.bg(t.hover))
+                                    .on_click((_e, cx) => this.startRole(role, cx))
+                                    .child("未啟動 · 啟動")
+                            );
+                        })
+                      )
+                      .children(
+                        otherAgents.map((a, idx) => {
+                          const p = a.pane ? paneById.get(a.pane) : null;
+                          const label = a.title || p?.title || a.program?.name || a.address;
+                          const stName = a.status || "idle";
+                          return h_flex()
+                            .id(`issue-agent-${idx}`)
+                            .px(7)
+                            .py(4)
+                            .gap(6)
+                            .rounded(5)
+                            .bg(t.chrome)
+                            .border(1)
+                            .border_color(t.border)
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover))
+                            .on_click(() => {
+                              if (a.pane) run("pane.focus", { pane: a.pane });
+                              else if (a.tab) run("tab.select", { id: a.tab });
+                              else if (a.address) run("pane.focus", { terminal: a.address });
+                            })
+                            .child(
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .flex_1()
+                                .min_w(0)
+                                .child(div().size(6).rounded(3).flex_none().bg(agentDotColor(stName, t)))
+                                .child(div().text_size(11).truncate().text_color(t.foreground).child(label))
+                            )
+                            .child(div().flex_none().text_size(10).text_color(t.dim).child(stName));
+                        })
+                      )
+                  )
+              )
+              // Team Crew (TEAM page only: team agents, grouped by team and collapsible)
+              .when(this.isTeam && Boolean(this.cwd), (el) =>
                 el.child(
                   v_flex()
                     .p(9)
@@ -2299,7 +2427,7 @@ export default class IssuePanel extends View {
                 )
               )
               // Status Overview Card
-              .when(Boolean(cur), (el) =>
+              .when(this.isTeam && Boolean(cur), (el) =>
                 el
                   .child(
                     v_flex()
@@ -2394,106 +2522,6 @@ export default class IssuePanel extends View {
                       )
                   )
                   .child(this.renderPushCard(cur, t))
-                  // Team / Agents Live Status Section
-                  .child(
-                    v_flex()
-                      .p(9)
-                      .gap(6)
-                      .rounded(7)
-                      .bg(t.surface)
-                      .border(1)
-                      .border_color(t.border)
-                      .child(
-                        h_flex()
-                          .justify_between()
-                          .items_center()
-                          .child(div().font_semibold().text_size(11.5).child("組員即時狀態"))
-                          .child(div().text_size(10).text_color(t.dim).child(`${activeAgents.length} 運作中`))
-                      )
-                      .children(
-                        ["lead", "inv", "dev", "qa", "rel"].map((role) => {
-                          const rs = roleState(role);
-                          const started = Boolean(rs.term);
-                          return h_flex()
-                            .id(`issue-role-${role}`)
-                            .px(7)
-                            .py(4)
-                            .gap(6)
-                            .rounded(5)
-                            .bg(t.chrome)
-                            .border(1)
-                            .border_color(t.border)
-                            .items_center()
-                            .justify_between()
-                            .when(started, (r) =>
-                              r
-                                .cursor_pointer()
-                                .hover((x) => x.bg(t.hover))
-                                .on_click(() => run("pane.focus", { terminal: rs.term.address }))
-                            )
-                            .child(
-                              h_flex()
-                                .gap(6)
-                                .items_center()
-                                .child(div().size(6).rounded(3).flex_none().bg(started ? agentDotColor(rs.status, t) : t.chrome).border(1).border_color(t.dim))
-                                .child(div().text_size(11).text_color(t.foreground).child(role))
-                            )
-                            .child(
-                              started
-                                ? div().flex_none().text_size(10).text_color(t.dim).child(ROLE_AGENT_STATE[rs.status] || rs.status)
-                                : div()
-                                    .id(`issue-role-start-${role}`)
-                                    .flex_none()
-                                    .px(6)
-                                    .py(1)
-                                    .rounded(4)
-                                    .border(1)
-                                    .border_color(t.accent + "66")
-                                    .text_size(10)
-                                    .text_color(t.accent)
-                                    .cursor_pointer()
-                                    .hover((x) => x.bg(t.hover))
-                                    .on_click((_e, cx) => this.startRole(role, cx))
-                                    .child("未啟動 · 啟動")
-                            );
-                        })
-                      )
-                      .children(
-                        otherAgents.map((a, idx) => {
-                          const p = a.pane ? paneById.get(a.pane) : null;
-                          const label = a.title || p?.title || a.program?.name || a.address;
-                          const stName = a.status || "idle";
-                          return h_flex()
-                            .id(`issue-agent-${idx}`)
-                            .px(7)
-                            .py(4)
-                            .gap(6)
-                            .rounded(5)
-                            .bg(t.chrome)
-                            .border(1)
-                            .border_color(t.border)
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .hover((s) => s.bg(t.hover))
-                            .on_click(() => {
-                              if (a.pane) run("pane.focus", { pane: a.pane });
-                              else if (a.tab) run("tab.select", { id: a.tab });
-                              else if (a.address) run("pane.focus", { terminal: a.address });
-                            })
-                            .child(
-                              h_flex()
-                                .gap(6)
-                                .items_center()
-                                .flex_1()
-                                .min_w(0)
-                                .child(div().size(6).rounded(3).flex_none().bg(agentDotColor(stName, t)))
-                                .child(div().text_size(11).truncate().text_color(t.foreground).child(label))
-                            )
-                            .child(div().flex_none().text_size(10).text_color(t.dim).child(stName));
-                        })
-                      )
-                  )
                   // Handoff Documents List
                   .child(
                     v_flex()
@@ -2588,3 +2616,4 @@ export default class IssuePanel extends View {
       );
   }
 }
+

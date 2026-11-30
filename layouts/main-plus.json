@@ -186,6 +186,16 @@
                       "content": {
                         "mod": "issue-panel"
                       }
+                    },
+                    {
+                      "id": "team",
+                      "type": "block",
+                      "content": {
+                        "mod": "issue-panel",
+                        "props": {
+                          "page": "team"
+                        }
+                      }
                     }
                   ],
                   "active": "files"
