@@ -11,6 +11,16 @@
       "type": "column",
       "children": [
         {
+          "id": "resume-hook",
+          "type": "block",
+          "content": {
+            "mod": "resume-restore"
+          },
+          "size": {
+            "px": 0
+          }
+        },
+        {
           "id": "brand",
           "type": "block",
           "content": {
