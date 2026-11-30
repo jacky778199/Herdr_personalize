@@ -108,6 +108,46 @@ class TestIssueParser(unittest.TestCase):
             self.assertEqual(res2["current"]["status"], "NEED_HUMAN")
             self.assertTrue(res2["current"]["circuit_breaker"])
 
+    def test_stage_roles_waiting_review_and_breaker_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp) / ".ai_team" / "issue_01"
+            d.mkdir(parents=True)
+            (d / "00_board.md").write_text(
+                "# Issue 01\n- **目前階段**: 階段二\n- **狀態**: `WAITING_REVIEW`\n"
+                "- **重試計數**:\n  - 偵察 (`inv`): `0`\n  - 實作/測試 (`dev`/`qa`): `3`\n  - Code Review: `0`\n",
+                encoding="utf-8",
+            )
+            cur = parser.scan_workspace(tmp)["current"]
+            self.assertTrue(cur["waiting_review"])
+            self.assertEqual(cur["breaker_source"], ["dev_qa"])
+            self.assertTrue(cur["circuit_breaker"])
+            stages = {s["num"]: s for s in cur["stages"]}
+            self.assertEqual(stages[2]["roles"], ["lead", "dev"])
+            self.assertEqual(stages[3]["doc"], "03_test_report.md")
+            self.assertEqual(stages[5]["roles"], ["rel"])
+            self.assertIsNone(stages[4]["doc"])
+
+            (d / "00_board.md").write_text(
+                "# Issue 01\n- **狀態**: `NEED_HUMAN`\n", encoding="utf-8"
+            )
+            cur = parser.scan_workspace(tmp)["current"]
+            self.assertEqual(cur["breaker_source"], ["status"])
+            self.assertFalse(cur["waiting_review"])
+
+    def test_retry_regex_tolerates_label_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp) / ".ai_team" / "issue_01"
+            d.mkdir(parents=True)
+            (d / "00_board.md").write_text(
+                "# Issue 01\n- **狀態**: `IN_PROGRESS`\n"
+                "- inv 偵察重試: 2\n- dev/qa 實作測試重試：1\n- 審查 (review) 重試: `3`\n"
+                "- **[階段一]** 派工 inv：第 9 次\n",
+                encoding="utf-8",
+            )
+            cur = parser.scan_workspace(tmp)["current"]
+            self.assertEqual(cur["retries"], {"inv": 2, "dev_qa": 1, "review": 3})
+            self.assertEqual(cur["breaker_source"], ["review"])
+
     def test_fault_tolerance_missing_or_malformed(self):
         with tempfile.TemporaryDirectory() as tmp:
             # Missing .ai_team

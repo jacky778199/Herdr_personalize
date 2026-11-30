@@ -17,7 +17,28 @@ import {
   focused,
   watchFolder,
   window,
+  shared,
+  setShared,
+  readTextFile,
+  writeTextFile,
+  notify,
 } from "herdr";
+
+const AGENT_CHOICES = [
+  { id: "agy", label: "AGY", argv: ["agy"] },
+  { id: "cursor", label: "Cursor", argv: ["agent"] },
+  { id: "pi", label: "PI", argv: ["pi"] },
+];
+const AGENT_SHARED_KEY = "issue-panel.default-agent";
+
+function defaultAgentId() {
+  const v = shared?.(AGENT_SHARED_KEY);
+  return AGENT_CHOICES.some((a) => a.id === v) ? v : "agy";
+}
+
+function agentChoice(id) {
+  return AGENT_CHOICES.find((a) => a.id === id) || AGENT_CHOICES[0];
+}
 
 const STAGES = [
   { num: 1, label: "1.偵察" },
@@ -47,6 +68,7 @@ function statusStyle(status, t) {
   const s = String(status || "UNKNOWN").toUpperCase();
   if (s === "DONE") return { label: "DONE", fg: "#10b981", bg: "#10b98122", border: "#10b98155" };
   if (s === "NEED_HUMAN") return { label: "NEED_HUMAN", fg: "#ef4444", bg: "#ef444422", border: "#ef444466" };
+  if (s === "WAITING_REVIEW") return { label: "等待你審核", fg: "#f59e0b", bg: "#f59e0b22", border: "#f59e0b66" };
   if (s === "BLOCKED") return { label: "BLOCKED", fg: "#f59e0b", bg: "#f59e0b22", border: "#f59e0b55" };
   if (s === "IN_PROGRESS") return { label: "IN_PROGRESS", fg: t.accent, bg: t.accent + "22", border: t.accent + "55" };
   return { label: s, fg: t.muted, bg: t.surface, border: t.border };
@@ -102,6 +124,23 @@ const ROLE_TO_TEMPLATE = {
 };
 
 const ROLE_ORDER = { lead: 0, inv: 1, dev: 2, qa: 3, rel: 4 };
+
+// Role that works in each stage, and the shared slot it takes over when the stage starts.
+const STAGE_PRIMARY_ROLE = { 1: "inv", 2: "dev", 3: "qa", 5: "rel" };
+const ROLE_SLOT = { inv: "rightTop", rel: "rightTop", dev: "rightBottom", qa: "rightBottom" };
+const BREAKER_LABEL = {
+  inv: "偵察重試",
+  dev_qa: "實作/測試重試",
+  review: "Code Review 重試",
+  status: "NEED_HUMAN",
+};
+const ROLE_AGENT_STATE = {
+  working: "執行中",
+  blocked: "需要你",
+  done: "已完成",
+  idle: "待命",
+  none: "未啟動",
+};
 
 function sanitizeTeamId(raw) {
   const s = String(raw || "")
@@ -347,6 +386,9 @@ export default class IssuePanel extends View {
     this.buildingLayout = false;
     this.layoutStatus = "";
     this.collapsedTeams = new Set();
+    this.autoSwitch = true;
+    this._autoKey = null;
+    this._excludeDone = new Set();
 
     if (this.isDetail) {
       this.handle = cx.focus_handle();
@@ -378,6 +420,77 @@ export default class IssuePanel extends View {
     if (sig !== this._agentSig) {
       this._agentSig = sig;
       cx.notify();
+    }
+    this.autoSwitchSlots();
+  }
+
+  stageKey() {
+    const cur = this.data?.current;
+    return cur ? `${cur.id}:${cur.stage}` : null;
+  }
+
+  // Show the stage's role in its shared slot, only when the stage changes.
+  autoSwitchSlots() {
+    const key = this.stageKey();
+    if (!key || key === this._autoKey) return;
+    const tp = this.activeThreePanes();
+    if (!tp) return;
+    this._autoKey = key;
+    if (!this.autoSwitch) return;
+    const cur = this.data.current;
+    const role = STAGE_PRIMARY_ROLE[cur.stage];
+    if (!role) return;
+    const term = this.findRoleTerminal([role], this.currentTeamMembers());
+    if (term?.address) run("terminal.show", { terminal: term.address, pane: tp[ROLE_SLOT[role]] });
+  }
+
+  // On circuit breaker, tell this team's working agents to stop (once per issue + counts).
+  checkBreaker(cx) {
+    const cur = this.data?.current;
+    if (!cur?.circuit_breaker) return;
+    const key = `issue-panel.breaker.${this.cwd}.${cur.id}.${cur.retries?.inv}.${cur.retries?.dev_qa}.${cur.retries?.review}.${cur.status}`;
+    try {
+      if (localStorage.getItem(key)) return;
+      localStorage.setItem(key, "1");
+    } catch {
+      if (this._breakerKey === key) return;
+      this._breakerKey = key;
+    }
+    const sources = (cur.breaker_source ?? []).map((s) => BREAKER_LABEL[s] || s).join("、");
+    notify?.({
+      title: `Issue ${cur.id} 已熔斷`,
+      body: `${sources || "重試上限"}，已通知 agent 停止，等待人工`,
+      level: "warning",
+    });
+    const members = this.currentTeamMembers();
+    const working = new Set((agents?.() ?? []).filter((a) => a.status === "working").map((a) => a.address));
+    cx.spawn(async () => {
+      for (const m of members) {
+        if (!working.has(m.address)) continue;
+        try {
+          await hc(["send", m.address, "<停止：已熔斷，等待人工>"]);
+        } catch {
+          // ignore: agent may have exited
+        }
+      }
+    });
+  }
+
+  // Keep .ai_team/ out of the target repo's git status without touching its .gitignore.
+  async ensureAiTeamExcluded(cwd) {
+    if (!cwd || this._excludeDone.has(cwd)) return;
+    this._excludeDone.add(cwd);
+    try {
+      const r = await exec("git", ["rev-parse", "--git-path", "info/exclude"], { cwd, timeout: 5000 });
+      if (r.code !== 0 || !r.stdout?.trim()) return;
+      let file = r.stdout.trim();
+      if (!/^([a-zA-Z]:)?[\\/]/.test(file)) file = `${cwd.replace(/\\/g, "/").replace(/\/+$/, "")}/${file}`;
+      const cur = (await readTextFile(file)) ?? null;
+      if (cur !== null && /^\/?\.ai_team\/?\s*$/m.test(cur)) return;
+      const sep = cur && !cur.endsWith("\n") ? "\n" : "";
+      await writeTextFile(file, `${cur ?? ""}${sep}.ai_team/\n`, cur);
+    } catch {
+      // not a git repo or not writable: skip
     }
   }
 
@@ -483,6 +596,8 @@ export default class IssuePanel extends View {
             this.lastSyncAt = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
             this.error = null;
             this.ensureWatcher(cx);
+            this.checkBreaker(cx);
+            this.loadPushInfo(cx);
           } else {
             this.error = parsed?.error || "解析 Issue 狀態失敗";
           }
@@ -717,9 +832,15 @@ export default class IssuePanel extends View {
     return `${clean.slice(0, 24)}-${Date.now().toString(36).slice(-6)}`;
   }
 
-  async spawnTeamAgent(cx, { role, teamId, cwd, parentAddr }) {
-    const template = ROLE_TO_TEMPLATE[role];
-    if (!template || !cwd) return null;
+  async spawnTeamAgent(cx, { role, teamId, cwd, parentAddr, quietParent }) {
+    if (role === "lead" && !parentAddr) {
+      // A parentless terminal has no pane in Herdr, so terminal.show can't place it.
+      // Hang the lead under the left pane's shell; --no-notify keeps hc from typing into it.
+      const leftPane = this.threePanes?.left;
+      parentAddr = (panes?.() ?? []).find((p) => p.pane === leftPane)?.terminal || null;
+      quietParent = true;
+    }
+    if (!ROLE_TO_TEMPLATE[role] || !cwd) return null;
     const name = this.uniqueTerminalName(`${teamId}-${role}`);
     const args = [
       "run",
@@ -736,14 +857,26 @@ export default class IssuePanel extends View {
     ];
     if (parentAddr) {
       args.push("--parent", parentAddr, "--outlive-parent");
+      if (quietParent) args.push("--no-notify");
     } else {
       args.push("--no-parent");
     }
-    args.push(template);
+    const choice = agentChoice(defaultAgentId());
+    // Plain launch: `hc run <template>` needs `sh` (absent on Windows). The role prompt
+    // (templates/roles/<role>.md, made by install-templates.ps1) is sent once the agent is ready.
+    const issueId = this.selectedIssueId || this.data?.current?.id || null;
+    const issueDir = issueId ? `.ai_team/issue_${issueId}` : ".ai_team/issue_<ID>";
+    const task =
+      role === "lead"
+        ? `你是 team ${teamId} 的 lead。Issue 目錄：${issueDir}。先讀 00_board.md（沒有就建立），` +
+          `再向使用者確認任務目標。inv/dev/qa/rel 等 agent 會由面板啟動（label role=inv|dev|qa|rel），用 hc ls 查它們的位址並用 hc send 派工。`
+        : `你是 team ${teamId} 的 ${role}。Issue 目錄：${issueDir}。等 lead 派工；` +
+          (parentAddr ? `回報用：hc send ${parentAddr} "<摘要>"。` : "");
+    args.push("--label", `agent=${choice.id}`, "--", ...choice.argv);
 
     const res = await hc(args);
     if (res.code !== 0) {
-      throw new Error(res.stderr?.trim() || res.stdout?.trim() || `hc run ${template} 失敗 (${res.code})`);
+      throw new Error(res.stderr?.trim() || res.stdout?.trim() || `hc run ${choice.argv[0]} 失敗 (${res.code})`);
     }
     let addr = null;
     try {
@@ -762,6 +895,34 @@ export default class IssuePanel extends View {
       30,
       100
     );
+    // Deliver the role prompt + first task in the background once the agent has booted,
+    // so the pane is connected right away.
+    cx.spawn(async (cx) => {
+    try {
+      const roleFile = `${appHome()}/mods/issue-panel/templates/roles/${ROLE_TO_TEMPLATE[role]}.md`.replace(/\\/g, "/");
+      let prompt = await readTextFile(roleFile);
+      if (!prompt) {
+        // Fallback: read through PowerShell
+        const r = await exec("powershell.exe", ["-NoProfile", "-Command", `Get-Content -Raw -Encoding UTF8 -LiteralPath '${roleFile}'`]);
+        prompt = r.stdout;
+      }
+      if (!prompt || !prompt.trim()) throw new Error(`找不到角色檔 ${roleFile}`);
+      const w = await hc(["wait", name, "--timeout", "8"]);
+      const sent = await hc(["send", name, `${prompt.trim()}\n\n---\n## 本次任務\n${task}`]);
+      if (sent.code !== 0) {
+        throw new Error(`hc send 失敗: ${sent.stderr?.trim() || sent.stdout?.trim() || sent.code} (wait=${w.code})`);
+      }
+      // Long pastes are collapsed ("[Pasted text +N lines]") and the trailing Enter is
+      // swallowed by the paste, so press Enter again to submit.
+      await pollUntil(cx, () => null, 10, 100);
+      await hc(["keys", name, "enter"]);
+    } catch (err) {
+      const msg = `${role} 角色提示失敗: ${String(err)}`;
+      this.layoutStatus = msg;
+      notify?.({ title: "Issue Panel", body: msg, level: "error" });
+      cx?.notify?.();
+    }
+    });
     return found || (addr ? { address: addr, name } : null);
   }
 
@@ -772,9 +933,13 @@ export default class IssuePanel extends View {
     const teamId = this.currentTeamId(wsTerms);
     let teamMembers = this.currentTeamMembers(wsTerms);
 
+    await this.ensureAiTeamExcluded(targetCwd);
+
     let leadTerm = this.findRoleTerminal(["lead"], teamMembers);
-    let rtTerm = this.findRoleTerminal(["inv", "rel"], teamMembers);
-    let rbTerm = this.findRoleTerminal(["dev", "qa"], teamMembers);
+    const byRole = {};
+    for (const role of ["inv", "dev", "qa", "rel"]) {
+      byRole[role] = this.findRoleTerminal([role], teamMembers);
+    }
 
     let createdCount = 0;
 
@@ -785,38 +950,27 @@ export default class IssuePanel extends View {
         role: "lead",
         teamId,
         cwd: targetCwd,
-        parentAddr: null,
+        // A terminal with no parent has no pane in Herdr, so `terminal.show` can't place it.
+        // Hang the lead under the left pane's shell (sub-agent), like inv/dev hang under lead.
+        parentAddr: (panes?.() ?? []).find((p) => p.pane === tp.left)?.terminal || null,
+        quietParent: true,
       });
       if (leadTerm) createdCount += 1;
     }
 
     const parentAddr = leadTerm?.address || null;
     const pending = [];
-    if (!rtTerm) {
+    for (const role of ["inv", "dev", "qa", "rel"]) {
+      if (byRole[role]) continue;
       pending.push(
         this.spawnTeamAgent(cx, {
-          role: "inv",
+          role,
           teamId,
           cwd: targetCwd,
           parentAddr,
         }).then((t) => {
           if (t) {
-            rtTerm = t;
-            createdCount += 1;
-          }
-        })
-      );
-    }
-    if (!rbTerm) {
-      pending.push(
-        this.spawnTeamAgent(cx, {
-          role: "dev",
-          teamId,
-          cwd: targetCwd,
-          parentAddr,
-        }).then((t) => {
-          if (t) {
-            rbTerm = t;
+            byRole[role] = t;
             createdCount += 1;
           }
         })
@@ -824,10 +978,15 @@ export default class IssuePanel extends View {
     }
 
     if (pending.length > 0) {
-      this.layoutStatus = `正在建立 Team ${teamId} · 啟動 inv / dev…`;
+      this.layoutStatus = `正在建立 Team ${teamId} · 啟動 inv / dev / qa / rel…`;
       cx?.notify?.();
       await Promise.all(pending);
     }
+
+    const stage = this.data?.current?.stage ?? 0;
+    const rtTerm = stage === 5 ? byRole.rel || byRole.inv : byRole.inv || byRole.rel;
+    const rbTerm = stage === 3 ? byRole.qa || byRole.dev : byRole.dev || byRole.qa;
+    this._autoKey = this.stageKey();
 
     let connected = 0;
     if (leadTerm?.address) {
@@ -899,6 +1058,38 @@ export default class IssuePanel extends View {
       } catch (err) {
         this.layoutStatus = `啟動 ${role} 失敗: ${String(err)}`;
       } finally {
+        cx?.notify?.();
+      }
+    });
+  }
+
+  startRole(role, cx) {
+    if (!this.cwd || this._starting?.has(role)) return;
+    this._starting = this._starting ?? new Set();
+    this._starting.add(role);
+    const members = this.currentTeamMembers();
+    const leadTerm = this.findRoleTerminal(["lead"], members);
+    const tp = this.activeThreePanes();
+    this.layoutStatus = `正在啟動 ${role}…`;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const spawned = await this.spawnTeamAgent(cx, {
+          role,
+          teamId: this.currentTeamId(),
+          cwd: this.cwd,
+          parentAddr: role === "lead" ? null : leadTerm?.address || null,
+        });
+        const slot = ROLE_SLOT[role] ? tp?.[ROLE_SLOT[role]] : role === "lead" ? tp?.left : null;
+        const stageRole = STAGE_PRIMARY_ROLE[this.data?.current?.stage];
+        if (spawned?.address && slot && (role === "lead" || role === stageRole)) {
+          run("terminal.show", { terminal: spawned.address, pane: slot });
+        }
+        this.layoutStatus = `已啟動 ${role}`;
+      } catch (err) {
+        this.layoutStatus = `啟動 ${role} 失敗: ${String(err)}`;
+      } finally {
+        this._starting.delete(role);
         cx?.notify?.();
       }
     });
@@ -994,6 +1185,231 @@ export default class IssuePanel extends View {
         cx.notify();
       }
     });
+  }
+
+  renderTeamWorkflow(cur, t, roleState) {
+    const primary = STAGE_PRIMARY_ROLE[cur.stage];
+    const mismatch = cur.status !== "DONE" && primary && roleState(primary).status === "none";
+    const docByName = new Map((cur.docs ?? []).map((d) => [d.name, d]));
+    const stages = cur.stages?.length ? cur.stages : STAGES.map((s) => ({ num: s.num, roles: [], doc: null }));
+    const warn = (text, fg, bg, border) =>
+      div().px(8).py(4).rounded(5).bg(bg).border(1).border_color(border).text_size(10.5).font_medium().text_color(fg).child(text);
+    return v_flex()
+      .gap(4)
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .child(div().text_size(10.5).font_semibold().text_color(t.muted).child("Team 工作流程"))
+          .child(div().text_size(10).text_color(t.dim).child(`目前階段：${cur.stage_text || cur.stage_label}`))
+      )
+      .when(cur.waiting_review, (w) => w.child(warn("等待你審核", "#f59e0b", "#f59e0b22", "#f59e0b66")))
+      .when(mismatch, (w) =>
+        w.child(warn(`階段${cur.stage}但 ${primary} 未啟動`, "#f59e0b", "#f59e0b22", "#f59e0b66"))
+      )
+      .children(
+        stages.map((s) => {
+          const done = cur.stage > s.num || (cur.status === "DONE" && cur.stage >= s.num);
+          const active = cur.stage === s.num && cur.status !== "DONE";
+          const hot = cur.circuit_breaker ? "#ef4444" : t.accent;
+          const doc = s.doc ? docByName.get(s.doc) : null;
+          return h_flex()
+            .gap(6)
+            .px(6)
+            .py(3)
+            .rounded(4)
+            .items_center()
+            .bg(done ? "#10b98122" : active ? hot + "22" : t.chrome)
+            .border(1)
+            .border_color(done ? "#10b98155" : active ? hot + "66" : t.border)
+            .child(
+              div()
+                .w(70)
+                .flex_none()
+                .truncate()
+                .text_size(10)
+                .font_medium()
+                .text_color(done ? "#10b981" : active ? hot : t.dim)
+                .child(`${done ? "✓ " : ""}${s.num}.${s.name}`)
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .flex_none()
+                .children(
+                  (s.roles ?? []).map((role) =>
+                    h_flex()
+                      .gap(3)
+                      .items_center()
+                      .child(div().size(6).rounded(3).bg(roleState(role).term ? agentDotColor(roleState(role).status, t) : t.chrome).border(1).border_color(t.dim))
+                      .child(div().text_size(10).text_color(t.muted).child(role))
+                  )
+                )
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(9.5)
+                .text_color(t.dim)
+                .text_right()
+                .child(s.doc ? (doc?.exists ? `${s.doc} · ${doc.line_count}行` : `${s.doc} · 無`) : "–")
+            );
+        })
+      )
+      .when(this.activeThreePanes(), (w) =>
+        w.child(div().text_size(9.5).text_color(t.dim).child("版面比例未套用（herdr-app 無 pane 比例指令）"))
+      );
+  }
+
+  async gitOut(args) {
+    const r = await exec("git", args, { cwd: this.cwd, timeout: 30000 });
+    return { code: r.code, out: (r.stdout || "").trim(), err: (r.stderr || "").trim() };
+  }
+
+  loadPushInfo(cx) {
+    const cur = this.data?.current;
+    if (!cur || cur.status !== "DONE" || !this.cwd) return;
+    const key = `${this.cwd}:${cur.id}`;
+    if (this._pushKey === key) return;
+    this._pushKey = key;
+    this.pushInfo = null;
+    this.pushResult = null;
+    cx.spawn(async (cx) => {
+      try {
+        const branch = await this.gitOut(["rev-parse", "--abbrev-ref", "HEAD"]);
+        if (branch.code !== 0) return;
+        const remote = await this.gitOut(["remote", "get-url", "origin"]);
+        const base = await this.gitOut(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+        const status = await this.gitOut(["status", "--short", "--", ".", ":(exclude).ai_team"]);
+        let tool = null;
+        for (const name of ["glab", "gh"]) {
+          try {
+            const v = await exec(name, ["--version"], { timeout: 5000 });
+            if (v.code === 0) {
+              tool = name;
+              break;
+            }
+          } catch {
+            // not installed
+          }
+        }
+        this.pushInfo = {
+          branch: branch.out,
+          remote: remote.code === 0 ? remote.out : "",
+          base: base.code === 0 ? base.out.replace(/^origin\//, "") : "main",
+          changes: status.out ? status.out.split(/\r?\n/) : [],
+          tool,
+        };
+      } catch {
+        this.pushInfo = null;
+      } finally {
+        cx.notify();
+      }
+    });
+  }
+
+  confirmPush(cx) {
+    const cur = this.data?.current;
+    const info = this.pushInfo;
+    if (!cur || !info || this.pushBusy) return;
+    this.pushBusy = true;
+    this.pushResult = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const fail = (step, r) => {
+        throw new Error(`${step} 失敗: ${r.err || r.out || r.code}`);
+      };
+      try {
+        let branch = info.branch;
+        if (branch === "main" || branch === "master" || branch === "HEAD") {
+          const slug = String(cur.title || "")
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-+|-+$/g, "")
+            .slice(0, 30);
+          branch = `issue-${cur.id}${slug ? `-${slug}` : ""}`;
+          const r = await this.gitOut(["checkout", "-b", branch]);
+          if (r.code !== 0) fail("建立分支", r);
+        }
+        const add = await this.gitOut(["add", "-A", "--", ".", ":(exclude).ai_team"]);
+        if (add.code !== 0) fail("git add", add);
+        const staged = await this.gitOut(["diff", "--cached", "--quiet"]);
+        if (staged.code === 1) {
+          const c = await this.gitOut(["commit", "-m", `Issue ${cur.id}: ${cur.title}`]);
+          if (c.code !== 0) fail("git commit", c);
+        }
+        const push = await this.gitOut(["push", "-u", "origin", branch]);
+        if (push.code !== 0) fail("git push", push);
+        let msg = `已推送 ${branch}`;
+        if (info.tool) {
+          const mrArgs =
+            info.tool === "glab"
+              ? ["mr", "create", "--fill", "--yes", "--source-branch", branch, "--target-branch", info.base]
+              : ["pr", "create", "--fill", "--head", branch, "--base", info.base];
+          const mr = await exec(info.tool, mrArgs, { cwd: this.cwd, timeout: 60000 });
+          if (mr.code !== 0) fail(`${info.tool} 開 MR`, { err: mr.stderr?.trim(), out: mr.stdout?.trim(), code: mr.code });
+          msg += `，MR：${(mr.stdout || "").trim().split(/\r?\n/).pop()}`;
+        } else {
+          msg += "（未偵測到 glab/gh，請手動開 MR）";
+        }
+        this.pushResult = { ok: true, text: msg };
+        notify?.({ title: "Issue Panel", body: msg, level: "success" });
+      } catch (err) {
+        this.pushResult = { ok: false, text: String(err.message || err) };
+      } finally {
+        this.pushBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  renderPushCard(cur, t) {
+    const info = this.pushInfo;
+    if (cur.status !== "DONE" || !info) return null;
+    const res = this.pushResult;
+    return v_flex()
+      .p(9)
+      .gap(5)
+      .rounded(7)
+      .bg(t.surface)
+      .border(1)
+      .border_color("#10b98155")
+      .child(div().font_semibold().text_size(11.5).child("確認推送 MR"))
+      .child(div().text_size(10).text_color(t.muted).child(`分支：${info.branch} → base：${info.base}`))
+      .child(div().text_size(10).text_color(t.muted).truncate().child(`remote：${info.remote || "（無 origin）"}`))
+      .child(div().text_size(10).text_color(t.muted).child(`MR 工具：${info.tool || "未偵測到 glab/gh"}`))
+      .child(
+        div()
+          .text_size(9.5)
+          .text_color(t.dim)
+          .child(
+            info.changes.length
+              ? `變更 ${info.changes.length} 個檔案（不含 .ai_team）：${info.changes.slice(0, 5).join("；")}${info.changes.length > 5 ? "…" : ""}`
+              : "無待提交變更（只推送現有 commit）"
+          )
+      )
+      .when(Boolean(res), (w) =>
+        w.child(div().text_size(10).text_color(res.ok ? "#10b981" : "#ef4444").child(res.text))
+      )
+      .child(
+        div()
+          .id("issue-confirm-push")
+          .px(8)
+          .py(4)
+          .rounded(5)
+          .bg(this.pushBusy ? t.chrome : t.accent + "22")
+          .border(1)
+          .border_color(t.accent + "66")
+          .text_center()
+          .text_size(10.5)
+          .font_semibold()
+          .text_color(t.accent)
+          .cursor_pointer()
+          .when(!this.pushBusy, (b) => b.on_click((_e, cx) => this.confirmPush(cx)))
+          .child(this.pushBusy ? "推送中…" : "確認推送")
+      );
   }
 
   renderDetail(t, cx) {
@@ -1290,6 +1706,14 @@ export default class IssuePanel extends View {
     const crewTerms = teams.flatMap((tm) => tm.members);
     const hiddenCrewCount = crewTerms.filter((term) => !term.pane || !paneById.has(term.pane)).length;
     const currentTeamMembers = this.currentTeamMembers(wsTerms);
+    const agentByAddr = new Map((agents?.() ?? []).map((a) => [a.address, a]));
+    const roleState = (role) => {
+      const term = this.findRoleTerminal([role], currentTeamMembers);
+      if (!term) return { term: null, status: "none" };
+      return { term, status: agentByAddr.get(term.address)?.status || "idle" };
+    };
+    const teamAddrs = new Set(currentTeamMembers.map((m) => m.address));
+    const otherAgents = activeAgents.filter((a) => !teamAddrs.has(a.address));
 
     const slotInfo = (paneId, label, roles) => {
       const p = paneId ? paneById.get(paneId) : null;
@@ -1534,6 +1958,31 @@ export default class IssuePanel extends View {
                                 .on_click((_e, cx) => this.buildThreePanes(cx))
                                 .child(this.buildingLayout ? "建置中…" : tp ? "重建 3 格" : "建立 3 格視窗")
                             )
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .gap(4)
+                        .items_center()
+                        .child(div().text_size(10).text_color(t.muted).child("預設 Agent"))
+                        .children(
+                          AGENT_CHOICES.map((a) => {
+                            const on = defaultAgentId() === a.id;
+                            return div()
+                              .id(`default-agent-${a.id}`)
+                              .px(7)
+                              .py(2)
+                              .rounded(4)
+                              .border(1)
+                              .border_color(on ? t.accent : t.border)
+                              .bg(on ? t.accent + "22" : t.chrome)
+                              .text_size(10)
+                              .text_color(on ? t.accent : t.foreground)
+                              .cursor_pointer()
+                              .hover((s) => s.bg(on ? t.accent + "33" : t.hover))
+                              .on_click(() => setShared(AGENT_SHARED_KEY, a.id))
+                              .child(a.label);
+                          })
                         )
                     )
                     .when(Boolean(this.layoutStatus), (s) =>
@@ -1904,63 +2353,13 @@ export default class IssuePanel extends View {
                             .font_medium()
                             .text_color("#ef4444")
                             .child(
-                              cur.status === "NEED_HUMAN"
-                                ? "⚠ 已觸發人工介入（NEED_HUMAN）"
-                                : `⚠ 重試次數已達上限 (${cur.retry_max}/3)，觸發熔斷告警`
+                              `⚠ 熔斷：${(cur.breaker_source ?? []).map((k) => BREAKER_LABEL[k] || k).join("、") || "重試上限"}` +
+                              (cur.retry_max >= 3 ? ` (${cur.retry_max}/3)` : "")
                             )
                         )
                       )
-                      // 5-Stage Stepper
-                      .child(
-                        v_flex()
-                          .gap(4)
-                          .child(
-                            div()
-                              .text_size(10)
-                              .text_color(t.dim)
-                              .child(`目前階段：${cur.stage_text || cur.stage_label}`)
-                          )
-                          .child(
-                            h_flex()
-                              .gap(3)
-                              .children(
-                                STAGES.map((s) => {
-                                  const done = cur.stage > s.num || (cur.status === "DONE" && cur.stage >= s.num);
-                                  const active = cur.stage === s.num && cur.status !== "DONE";
-                                  const bg = done
-                                    ? "#10b98122"
-                                    : active
-                                      ? (cur.circuit_breaker ? "#ef444422" : t.accent + "22")
-                                      : t.chrome;
-                                  const border = done
-                                    ? "#10b98155"
-                                    : active
-                                      ? (cur.circuit_breaker ? "#ef444466" : t.accent + "66")
-                                      : t.border;
-                                  const fg = done
-                                    ? "#10b981"
-                                    : active
-                                      ? (cur.circuit_breaker ? "#ef4444" : t.accent)
-                                      : t.dim;
-                                  return div()
-                                    .flex_1()
-                                    .min_w(0)
-                                    .py(3)
-                                    .px(2)
-                                    .rounded(4)
-                                    .bg(bg)
-                                    .border(1)
-                                    .border_color(border)
-                                    .text_center()
-                                    .text_size(9.5)
-                                    .font_medium()
-                                    .text_color(fg)
-                                    .truncate()
-                                    .child(s.label);
-                                })
-                              )
-                          )
-                      )
+                      // Team workflow (stage x role x doc)
+                      .child(this.renderTeamWorkflow(cur, t, roleState))
                       // Retry Counters
                       .child(
                         h_flex()
@@ -1994,6 +2393,7 @@ export default class IssuePanel extends View {
                           }))
                       )
                   )
+                  .child(this.renderPushCard(cur, t))
                   // Team / Agents Live Status Section
                   .child(
                     v_flex()
@@ -2010,11 +2410,56 @@ export default class IssuePanel extends View {
                           .child(div().font_semibold().text_size(11.5).child("組員即時狀態"))
                           .child(div().text_size(10).text_color(t.dim).child(`${activeAgents.length} 運作中`))
                       )
-                      .when(activeAgents.length === 0, (el) =>
-                        el.child(div().text_size(10.5).text_color(t.dim).child("目前工作區無活躍 Agent"))
+                      .children(
+                        ["lead", "inv", "dev", "qa", "rel"].map((role) => {
+                          const rs = roleState(role);
+                          const started = Boolean(rs.term);
+                          return h_flex()
+                            .id(`issue-role-${role}`)
+                            .px(7)
+                            .py(4)
+                            .gap(6)
+                            .rounded(5)
+                            .bg(t.chrome)
+                            .border(1)
+                            .border_color(t.border)
+                            .items_center()
+                            .justify_between()
+                            .when(started, (r) =>
+                              r
+                                .cursor_pointer()
+                                .hover((x) => x.bg(t.hover))
+                                .on_click(() => run("pane.focus", { terminal: rs.term.address }))
+                            )
+                            .child(
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .child(div().size(6).rounded(3).flex_none().bg(started ? agentDotColor(rs.status, t) : t.chrome).border(1).border_color(t.dim))
+                                .child(div().text_size(11).text_color(t.foreground).child(role))
+                            )
+                            .child(
+                              started
+                                ? div().flex_none().text_size(10).text_color(t.dim).child(ROLE_AGENT_STATE[rs.status] || rs.status)
+                                : div()
+                                    .id(`issue-role-start-${role}`)
+                                    .flex_none()
+                                    .px(6)
+                                    .py(1)
+                                    .rounded(4)
+                                    .border(1)
+                                    .border_color(t.accent + "66")
+                                    .text_size(10)
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .hover((x) => x.bg(t.hover))
+                                    .on_click((_e, cx) => this.startRole(role, cx))
+                                    .child("未啟動 · 啟動")
+                            );
+                        })
                       )
                       .children(
-                        activeAgents.map((a, idx) => {
+                        otherAgents.map((a, idx) => {
                           const p = a.pane ? paneById.get(a.pane) : null;
                           const label = a.title || p?.title || a.program?.name || a.address;
                           const stName = a.status || "idle";

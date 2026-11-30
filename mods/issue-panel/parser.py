@@ -29,6 +29,27 @@ STAGE_NAMES = {
     5: "交付",
 }
 
+STAGE_ROLES = {
+    1: (["inv"], "01_analysis.md"),
+    2: (["lead", "dev"], "02_plan.md"),
+    3: (["qa"], "03_test_report.md"),
+    4: (["lead"], None),
+    5: (["rel"], "04_final_report.md"),
+}
+
+RETRY_KEYS = {
+    "inv": r"(?:偵察|inv)",
+    "dev_qa": r"(?:實作|測試|dev|qa)",
+    "review": r"(?:code\s*review|review|審查)",
+}
+
+
+def stage_info():
+    return [
+        {"num": n, "name": STAGE_NAMES[n], "roles": STAGE_ROLES[n][0], "doc": STAGE_ROLES[n][1]}
+        for n in sorted(STAGE_NAMES)
+    ]
+
 
 def fmt_mtime(ts):
     if not ts:
@@ -91,6 +112,9 @@ def parse_board(board_path, fallback_id):
         },
         "retry_max": 0,
         "circuit_breaker": False,
+        "breaker_source": [],
+        "waiting_review": False,
+        "stages": stage_info(),
         "logs": [],
         "board_exists": False,
     }
@@ -126,19 +150,21 @@ def parse_board(board_path, fallback_id):
     if status:
         result["status"] = status.upper()
 
-    inv_retry = _extract_int(content, r"^\s*-\s*偵察[^:：\n]*[:：]\s*`?(\d+)`?")
-    dev_qa_retry = _extract_int(content, r"^\s*-\s*實作/測試[^:：\n]*[:：]\s*`?(\d+)`?")
-    review_retry = _extract_int(content, r"^\s*-\s*Code\s*Review[^:：\n]*[:：]\s*`?(\d+)`?")
+    def retry_of(key):
+        # Bullet lines only; skip stage-log bullets such as "- **[階段一]** ...".
+        return _extract_int(
+            content,
+            r"^\s*-\s*(?!\*\*\[)[^:：\n]*?" + RETRY_KEYS[key] + r"[^:：\n]*[:：]\s*`?(\d+)`?",
+        )
 
-    retries = {
-        "inv": inv_retry,
-        "dev_qa": dev_qa_retry,
-        "review": review_retry,
-    }
-    retry_max = max(inv_retry, dev_qa_retry, review_retry)
+    retries = {key: retry_of(key) for key in ("inv", "dev_qa", "review")}
     result["retries"] = retries
-    result["retry_max"] = retry_max
-    result["circuit_breaker"] = retry_max >= 3 or result["status"] == "NEED_HUMAN"
+    result["retry_max"] = max(retries.values())
+    result["breaker_source"] = [key for key, val in retries.items() if val >= 3]
+    if result["status"] == "NEED_HUMAN":
+        result["breaker_source"].append("status")
+    result["circuit_breaker"] = bool(result["breaker_source"])
+    result["waiting_review"] = result["status"] == "WAITING_REVIEW"
 
     logs = []
     for line in content.splitlines():
@@ -287,6 +313,9 @@ def scan_workspace(cwd, selected_issue=None):
                     "retries": board["retries"],
                     "retry_max": board["retry_max"],
                     "circuit_breaker": board["circuit_breaker"],
+                    "breaker_source": board["breaker_source"],
+                    "waiting_review": board["waiting_review"],
+                    "stages": board["stages"],
                     "logs": board["logs"],
                     "board_exists": board["board_exists"],
                     "docs": docs,

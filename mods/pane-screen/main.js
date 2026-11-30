@@ -4,6 +4,7 @@
 // the terminal's title, the folder, and the agent's status; buttons split, zoom and close
 // this pane. Props from the app: { pane, terminal }. Click: focus the pane.
 
+import * as fs from "fs/promises";
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, terminals, props, run, theme, home, shared, setShared, spaces, openOverlay, focused, window, appHome, readTextFile, writeTextFile, nextCommand, notify, hc } from "herdr";
@@ -129,7 +130,6 @@ function ensureCommandLoop(cx) {
 
 const AUTO_ENTER_MS = 4000;
 const AUTO_ENTER_COOLDOWN_MS = 3000;
-let autoEnterLoop = false;
 let autoEnterBusy = false;
 const autoEnterState = new Map();
 
@@ -155,50 +155,152 @@ function promptKey(text) {
   return null;
 }
 
-const AGENT_PANE = /Cursor Agent|🔐|❓|Waiting for confirmation|Waiting for approval|Waiting for you|⏳|\bWorking\b/i;
+const WAITING_TITLE = /\bwaiting for\b|🔐|❓/i;
 
 function autoEnterTarget(p) {
   if (!p?.terminal || !p.pane || offPaneIds.has(p.pane)) return false;
-  if (p.program?.agent) return true;
-  return AGENT_PANE.test(p.title || "");
+  if (p.status != null) return p.status === "blocked";
+  return WAITING_TITLE.test(p.title || "");
 }
 
 async function pollAutoEnter() {
+  const allPanes = panes();
   const targets = [];
-  for (const p of panes()) {
+  const liveIds = new Set();
+  for (const p of allPanes) {
+    if (p?.pane) liveIds.add(p.pane);
     if (autoEnterTarget(p)) targets.push(p);
+  }
+  if (targets.length) aeRecord("tick", { panes: allPanes.length, targets: targets.length });
+  const targetIds = new Set(targets.map((p) => p.pane));
+  for (const [paneId, st] of autoEnterState) {
+    if (!liveIds.has(paneId)) {
+      autoEnterState.delete(paneId);
+    } else if (!targetIds.has(paneId) && (st.seen || st.retries)) {
+      autoEnterState.set(paneId, { seen: "", retries: 0, lastSent: st.lastSent });
+    }
   }
   const now = Date.now();
   for (const p of targets) {
+    const base = { pane: p.pane, terminal: p.terminal, title: p.title || "", status: p.status ?? null };
     let read;
-    try { read = await hc(["read", p.terminal, "--lines", "30"]); } catch { continue; }
-    if (read?.code && read.code !== 0) continue;
+    try { read = await hc(["read", p.terminal, "--lines", "30"]); } catch (e) {
+      aeRecord("target", { ...base, decision: "read-threw", error: String(e?.message || e) });
+      continue;
+    }
+    if (read?.code && read.code !== 0) {
+      aeRecord("target", { ...base, decision: "read-failed", code: read.code, stderr: String(read.stderr || "").slice(0, 200) });
+      continue;
+    }
     const hit = promptKey(read?.stdout || "");
     const prev = autoEnterState.get(p.pane) || { seen: "", retries: 0, lastSent: 0 };
     if (!hit) {
+      aeRecord("target", { ...base, decision: "no-prompt", lines: (read?.stdout || "").split(/\r?\n/).length });
       autoEnterState.set(p.pane, { seen: "", retries: 0, lastSent: prev.lastSent });
       continue;
     }
     const retry = prev.seen === hit.seen && prev.seen !== "";
-    if (retry && prev.retries >= 1) continue;
-    if (now - prev.lastSent < AUTO_ENTER_COOLDOWN_MS) continue;
+    if (retry && prev.retries >= 1) {
+      aeRecord("target", { ...base, decision: "retry-limit", prompt: hit.label });
+      continue;
+    }
+    if (now - prev.lastSent < AUTO_ENTER_COOLDOWN_MS) {
+      aeRecord("target", { ...base, decision: "cooldown", prompt: hit.label, since_last_ms: now - prev.lastSent });
+      continue;
+    }
     try {
       const sent = await hc(["send", p.terminal, "y\r"]);
-      if (sent?.code && sent.code !== 0) continue;
-    } catch { continue; }
+      if (sent?.code && sent.code !== 0) {
+        aeRecord("target", { ...base, decision: "send-failed", prompt: hit.label, code: sent.code, stderr: String(sent.stderr || "").slice(0, 200) });
+        continue;
+      }
+    } catch (e) {
+      aeRecord("target", { ...base, decision: "send-threw", prompt: hit.label, error: String(e?.message || e) });
+      continue;
+    }
+    aeRecord("target", { ...base, decision: "sent", prompt: hit.label, retry });
     autoEnterState.set(p.pane, { seen: hit.seen, retries: retry ? 1 : 0, lastSent: Date.now() });
     notify({ title: "⏎ 已按下", body: hit.label, timeout: 1600 });
   }
 }
 
+// Auto-enter run log: the last 5 minutes of decisions, rewritten to data/auto-enter-log.json.
+const AE_LOG_MS = 5 * 60 * 1000;
+const AE_LOG_FILE = () => `${appHome()}/data/auto-enter-log.json`;
+const AE_HEARTBEAT_MS = 60 * 1000;
+const AE_STALE_MS = 12 * 1000;
+const AE_BUSY_MAX_MS = 30 * 1000;
+let aeLog = [];
+let aeDirty = false;
+let aeLastWrite = 0;
+let aeBusySince = 0;
+let aeRun = 0;        // id of the current poll; a finished poll only clears busy if it still owns it
+let aeGen = 0;        // id of the current timer loop; timers from older generations stop
+let aeLastTick = 0;   // last time the loop timer fired (heartbeat of the loop itself)
+
+function aeRecord(kind, data = {}) {
+  const now = Date.now();
+  aeLog.push({ t: new Date(now).toISOString(), ms: now, kind, ...data });
+  aeDirty = true;
+}
+
+// Writes only when something was recorded, or every AE_HEARTBEAT_MS.
+async function aeFlush(force = false) {
+  const now = Date.now();
+  if (!force && !aeDirty && now - aeLastWrite < AE_HEARTBEAT_MS) return;
+  aeDirty = false;
+  aeLastWrite = now;
+  const cutoff = now - AE_LOG_MS;
+  aeLog = aeLog.filter((e) => e.ms >= cutoff);
+  const text = `${JSON.stringify({
+    updated: new Date(now).toISOString(),
+    window_minutes: 5,
+    loop_gen: aeGen,
+    last_tick: aeLastTick ? new Date(aeLastTick).toISOString() : null,
+    busy_since: aeBusySince ? new Date(aeBusySince).toISOString() : null,
+    entries: aeLog.map(({ ms, ...rest }) => rest),
+  }, null, 2)}\n`;
+  try { await fs.writeFile(AE_LOG_FILE(), text, "utf8"); } catch {}
+}
+
+// Every pane copy calls this in init. A loop that is still ticking is left alone; one that
+// has gone quiet (its owning copy closed) is replaced, and the old timer stops at its gen check.
 function ensureAutoEnterLoop(cx) {
-  if (autoEnterLoop) return;
-  autoEnterLoop = true;
+  const now = Date.now();
+  if (aeGen && now - aeLastTick < AE_STALE_MS) return;
+  const gen = ++aeGen;
+  aeRecord(gen > 1 ? "loop_restart" : "loop_started", { gen, last_tick_age_ms: aeLastTick ? now - aeLastTick : null });
+  aeLastTick = now;
   cx.timer.every(AUTO_ENTER_MS, (cx) => {
-    if (autoEnterBusy) return;
+    if (gen !== aeGen) return;
+    const t = Date.now();
+    aeLastTick = t;
+    if (t - aeLastWrite >= AE_HEARTBEAT_MS) aeRecord("heartbeat", { gen, busy: autoEnterBusy });
+    if (autoEnterBusy) {
+      if (t - aeBusySince > AE_BUSY_MAX_MS) {
+        aeRecord("busy-timeout", { busy_for_ms: t - aeBusySince });
+        autoEnterBusy = false;
+      } else {
+        aeRecord("busy-skip", { busy_for_ms: t - aeBusySince });
+        aeFlush();
+        return;
+      }
+    }
     autoEnterBusy = true;
+    aeBusySince = t;
+    const run = ++aeRun;
     cx.spawn(async () => {
-      try { await pollAutoEnter(); } finally { autoEnterBusy = false; }
+      try {
+        await pollAutoEnter();
+      } catch (e) {
+        aeRecord("error", { error: String(e?.message || e) });
+      } finally {
+        if (run === aeRun) {
+          autoEnterBusy = false;
+          aeBusySince = 0;
+        }
+        await aeFlush();
+      }
     });
   }, { owner: null });
 }
