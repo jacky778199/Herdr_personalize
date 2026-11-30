@@ -61,9 +61,17 @@ const leaf = (path) => {
 // name, else the live folder, and asks Agents to follow.
 const VIEWS = [
   { id: "machine", label: "By machine", icon: "monitor", agents: "grouped" },
-  { id: "project", label: "By project folder", icon: "folder", agents: "project" },
+  { id: "project", label: "By project", icon: "folder", agents: "project" },
 ];
 const viewOf = () => VIEWS.find((v) => v.id === shared("spaces.view")) ?? VIEWS[0];
+
+// "Builder/Dev" is project "Builder": the part before the slash. No slash: null.
+const projectPrefix = (name) => {
+  const s = String(name ?? "");
+  const i = s.indexOf("/");
+  if (i <= 0 || i === s.length - 1) return null;
+  return s.slice(0, i).trim() || null;
+};
 const idPart = (s) => {
   let h = 0;
   for (const c of String(s)) h = Math.imul(h, 31) + c.codePointAt(0) | 0;
@@ -428,11 +436,14 @@ export default class Spaces extends View {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
-  // Git repo name when known, otherwise the live folder's own name.
+  // A space named "Builder/Dev" is project "Builder" (the same rule agents-screen uses).
+  // Otherwise the git repo name when known, else the live folder's own name.
   // Same repo name on two machines shares one project. A folder git has not
   // answered for stays on its own so two unrelated "src" dirs do not merge.
   projectInfo(w, ps) {
     const folder = place(w, ps) || w.folder || "";
+    const prefix = projectPrefix(w.name);
+    if (prefix) return { key: `name:${prefix.toLowerCase()}`, label: prefix, folder };
     const g = this.git[where(w, ps)];
     if (g?.name) return { key: `repo:${g.name.toLowerCase()}`, label: g.name, folder };
     const label = (!w.named && w.name) ? w.name : (leaf(folder) || w.name || "Other");

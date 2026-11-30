@@ -159,8 +159,22 @@ const SORTS = [
   { id: "project", label: "By project", icon: "layers" },
 ];
 
-// A project is the terminal's `project` label (hc label t3 project=bmc-fw), else its space's name.
-const projectOf = (a, labels) => labels.get(a.address)?.project || a.space_name || "Unsorted";
+// A project is the terminal's `project` label (hc label t3 project=bmc-fw), else the automatic one
+// (see autoProject), else its space's name.
+const projectOf = (a, labels) => labels.get(a.address)?.project || labels.get(a.address)?.auto || a.space_name || "Unsorted";
+
+// "Builder/Dev" is project "Builder" (the part before the slash); no slash: null.
+function splitName(name) {
+  const i = (name ?? "").indexOf("/");
+  if (i <= 0 || i === name.length - 1) return null;
+  return name.slice(0, i).trim() || null;
+}
+
+// The automatic project, used when no label is set: the space name's prefix, else the repo or
+// folder name spaces-plus publishes for the space, else the space's name.
+function autoProject(a, spaceProjects) {
+  return splitName(a.space_name) || spaceProjects[a.space]?.label || a.space_name || null;
+}
 // The machine an agent runs on: its address prefix (`vps/t7`), else this computer.
 const machineOf = (a) => (a.address.includes("/") ? a.address.split("/")[0] : "local");
 
@@ -217,6 +231,11 @@ function projectState(list, all) {
   for (const a of list) {
     if (labels.get(a.address)?.project || !tabProject.has(a.tab)) continue;
     labels.set(a.address, { ...labels.get(a.address), project: tabProject.get(a.tab) });
+  }
+  const spaceProjects = shared("spaces.projects") ?? {};
+  for (const a of list) {
+    if (labels.get(a.address)?.project) continue;
+    labels.set(a.address, { ...labels.get(a.address), auto: autoProject(a, spaceProjects) });
   }
   return labels;
 }
@@ -443,6 +462,8 @@ export default class Agents extends View {
     if (props()?.sortMenu) return;
 
     this.folded = new Set();
+    // Project groups the person opened or closed themselves; the rest follow attention.
+    this.touched = new Set();
     this.filterOpen = false;
     this.filterQuery = "";
     this.statusFilter = "all";
@@ -1360,9 +1381,14 @@ export default class Agents extends View {
       else groups.push({ id, label: byPriority ? SECTION[r] : byProject ? project : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
     }
 
+    // Project groups with nothing needing you (blocked or done) start closed; a group the
+    // person has opened or closed keeps that state. Other groups fold as they always did.
+    for (const g of groups) g.attention = g.members.some((a) => a.status === "blocked" || a.status === "done");
+    const foldedGroup = (g) => (byProject && g.id !== "pinned" && !this.touched.has(g.id) ? !g.attention : this.folded.has(g.id));
+
     // A group's header; it folds the group and shows counts/actions for projects.
     const header = (g) => {
-      const open = !this.folded.has(g.id);
+      const open = !foldedGroup(g);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
       const isProjectGroup = byProject && g.id !== "pinned";
       const blockedCount = isProjectGroup ? g.members.filter((a) => a.status === "blocked").length : 0;
@@ -1403,6 +1429,7 @@ export default class Agents extends View {
         .items_center()
         .cursor_pointer()
         .on_click((_e, cx) => {
+          this.touched.add(g.id);
           open ? this.folded.add(g.id) : this.folded.delete(g.id);
           cx.notify();
         })
@@ -1490,7 +1517,7 @@ export default class Agents extends View {
     });
     const rows = collapsed
       ? list.flatMap(withKids)
-      : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : (byProject ? members(g) : g.members.flatMap(withKids)))]);
+      : groups.flatMap((g) => [header(g), ...(foldedGroup(g) ? [] : (byProject ? members(g) : g.members.flatMap(withKids)))]);
 
     const chip = (id, label) => {
       const active = this.statusFilter === id;
