@@ -61,3 +61,5 @@ mods/**/gpui-kit.d.ts
 !scripts/**
 !mods/resume-restore/
 !mods/resume-restore/**
+mods/resume-restore/jsconfig.json
+mods/resume-restore/gpui-kit.d.ts
