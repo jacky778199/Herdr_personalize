@@ -24,6 +24,7 @@ import {
   notify,
 } from "herdr";
 import { initTed, loadTed, renderTedSection } from "./ted_view.js";
+import { loadConfig } from "./ted_source.js";
 
 const AGENT_CHOICES = [
   { id: "agy", label: "AGY", argv: ["agy"] },
@@ -406,8 +407,13 @@ export default class IssuePanel extends View {
       this.loadWorkspace(cx);
       if (!this.isTeam) {
         loadTed(this, cx);
-        cx.timer.every(8000, (cx) => {
-          if (window()?.active) loadTed(this, cx);
+        // The poll interval comes from config.json (poll_seconds), read once at start.
+        cx.spawn(async (cx) => {
+          const { cfg } = await loadConfig();
+          const seconds = Math.max(10, Number(cfg.poll_seconds) || 40);
+          cx.timer.every(seconds * 1000, (cx) => {
+            if (window()?.active) loadTed(this, cx);
+          });
         });
       }
       if (this.isTeam) this.ensureWatcher(cx);
@@ -1796,7 +1802,7 @@ export default class IssuePanel extends View {
               .when(Boolean(this.lastSyncAt), (el) =>
                 el.child(div().text_size(9.5).text_color(t.dim).child(this.lastSyncAt))
               )
-              .child(
+              .when(this.isTeam, (el) => el.child(
                 div()
                   .id("btn-issue-refresh")
                   .size(24)
@@ -1811,10 +1817,9 @@ export default class IssuePanel extends View {
                   .tooltip("重新掃描 .ai_team")
                   .on_click((_e, cx) => {
                     this.loadWorkspace(cx);
-                    loadTed(this, cx);
                   })
                   .child(svg("mods/cursor-usage/icons/refresh.svg").size(13))
-              )
+              ))
               .child(
                 div()
                   .id("btn-issue-close")

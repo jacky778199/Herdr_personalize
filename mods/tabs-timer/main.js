@@ -227,9 +227,9 @@ export default class Tabs extends View {
     };
     const panelButton = (id, label, icon) => {
       const on = this.panelHidden === false && this.bodyActive === id;
-      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
+      return h_flex().id(`panel-${id}`).h(26).w(30).flex_none().items_center().justify_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
+        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop).tooltip(label)
         .on_click((_e, cx) => {
           if (on) {
             this.actedAt = Date.now();
@@ -246,7 +246,7 @@ export default class Tabs extends View {
             if (wasActive !== id) run("layout.select", { stack: "panel-body", child: id });
             if (wasHidden) run("layout.show", { id: "panel" });
           }
-        }).child(svg(icon).size(14)).child(label);
+        }).child(svg(icon).size(14));
     };
     const maximized = !!this.maximized;
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)

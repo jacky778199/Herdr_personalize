@@ -1,3 +1,5 @@
 {
-  "ted_root": "W:/honjayt/Tools/ted"
+  "machine": "ted-honjayt",
+  "root": "/workspace/honjayt/ted",
+  "poll_seconds": 40
 }

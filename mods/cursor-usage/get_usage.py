@@ -414,6 +414,24 @@ def compute_data_signature(payload):
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def cache_data_ms(cached):
+    """Time (ms) the cached payload was fetched from a successful live sync; 0 otherwise."""
+    if not cached or not cached.get("ok") or cached.get("source_mode") != "live":
+        return 0.0
+    if cached.get("data_ts_ms"):
+        return float(cached["data_ts_ms"])
+    return float(cached.get("synced_ts") or 0) * 1000.0
+
+
+def cache_fallback(cached, sync_error):
+    """Last good live payload, returned as-is and flagged as not freshly synced."""
+    result = dict(cached)
+    result["changed"] = True
+    result["source_mode"] = "cache"
+    result["sync_warning"] = sync_error
+    return result
+
+
 def get_cursor_usage_details(if_changed=False, force=False):
     now_ts = time.time()
     local_sig = get_local_activity_signature()
@@ -485,9 +503,16 @@ def get_cursor_usage_details(if_changed=False, force=False):
         except Exception as e:
             sync_error = str(e)
 
-    # Fallback to local state.vscdb snapshot if live RPC failed or unavailable
+    # Live RPC failed or unavailable. Use the last live payload when it is newer
+    # than Cursor's local snapshot. Never combine quota from one source with
+    # call lists from another: that is what produced the wrong numbers.
     if source_mode != "live":
         snap = meta.get("snapshot")
+        snap_ms = float((snap or {}).get("fetchedAt") or 0)
+        cached_ms = cache_data_ms(cached)
+        if cached_ms > 0 and cached_ms >= snap_ms:
+            return cache_fallback(cached, sync_error)
+
         if snap and snap.get("charts"):
             charts = snap["charts"]
             now_ms = now_ts * 1000
@@ -501,13 +526,10 @@ def get_cursor_usage_details(if_changed=False, force=False):
             resp = json.loads(chosen_chart.get("response", "{}"))
             daily_spend = resp.get("dailySpend", [])
             limit_cents = int(resp.get("effectiveLimitCents", 65000) or 65000)
-            if cached and cached.get("today_calls"):
-                today_summary = cached.get("today_summary", today_summary)
-                today_calls = cached.get("today_calls", [])
+            # The snapshot has no per-call list, so today's calls stay empty here
+            # instead of showing older calls next to this snapshot's quota.
         elif cached and cached.get("ok"):
-            cached["changed"] = True
-            cached["source_mode"] = "cache"
-            return cached
+            return cache_fallback(cached, sync_error)
         else:
             return {"ok": False, "error": sync_error or "找不到本機用量快照或憑證"}
 
@@ -568,6 +590,7 @@ def get_cursor_usage_details(if_changed=False, force=False):
         "today_summary": today_summary,
         "today_calls": today_calls,
         "fetched_at": datetime.fromtimestamp(fetched_at_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
+        "data_ts_ms": fetched_at_ms,
     }
 
     data_sig = compute_data_signature(payload)
@@ -577,6 +600,8 @@ def get_cursor_usage_details(if_changed=False, force=False):
         # Update local_sig & synced_ts in cache so we don't re-hit RPC next tick
         cached["local_sig"] = local_sig
         cached["synced_ts"] = now_ts
+        if source_mode == "live":
+            cached["data_ts_ms"] = fetched_at_ms
         save_cache(cached)
         return {
             "ok": True,

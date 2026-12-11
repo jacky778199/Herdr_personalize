@@ -1984,7 +1984,11 @@ export default class CursorUsagePanel extends View {
                 ? (this.feesData?.from_cache ? "本地快取 · $/1M" : "官網同步 · $/1M")
                 : this.tab === "today" && this._watching
                   ? "即時監聽中 (今日)"
-                  : (d?.source_mode === "live" ? "每30分檢查 · 手動↻" : "離線快照 · state.vscdb")
+                  : d?.source_mode === "live"
+                    ? "每30分檢查 · 手動↻"
+                    : d?.source_mode === "cache"
+                      ? `同步失敗 · 顯示上次資料${d?.sync_warning ? ` (${String(d.sync_warning).slice(0, 60)})` : ""}`
+                      : "離線快照 · state.vscdb"
             )
           )
       );

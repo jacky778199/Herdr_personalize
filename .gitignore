@@ -4,6 +4,9 @@
 
 !.gitignore
 !README.md
+!CLAUDE.md
+!docs/
+!docs/**
 !install.ps1
 !note-bindings.example.json
 !layouts/

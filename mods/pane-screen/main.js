@@ -129,6 +129,12 @@ function ensureCommandLoop(cx) {
 }
 
 const AUTO_ENTER_MS = 4000;
+// Marks the highlighted option in an agent's prompt. Add or remove glyphs here
+// if an agent UI draws its cursor differently.
+const AUTO_ENTER_CURSORS = ["→", "❯", ">"];
+const AUTO_ENTER_CURSOR_RE = new RegExp(
+  "^(?:" + AUTO_ENTER_CURSORS.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")\\s*"
+);
 const AUTO_ENTER_COOLDOWN_MS = 3000;
 let autoEnterBusy = false;
 const autoEnterState = new Map();
@@ -142,6 +148,9 @@ function promptKey(text) {
   const bottom = lines.slice(-8).join("\n");
   if (!bottom) return null;
   const joined = bottom.replace(/[\r\n]/g, "");
+  // Enter presses the highlighted option, so the prompt only counts when the
+  // highlighted line (one starting with a cursor glyph) is the matching option.
+  const selectedLine = lines.slice(-8).find((l) => AUTO_ENTER_CURSOR_RE.test(l)) ?? "";
   const rules = [
     [/allow search\s*\(y\)/i, "Allow search (y)"],
     [/process\s*\(y\)/i, "process (y)"],
@@ -150,7 +159,9 @@ function promptKey(text) {
     [/\(y\)\s*\(enter\)/i, "(y) (enter)"],
   ];
   for (const [re, label] of rules) {
-    if (re.test(bottom) || re.test(joined)) return { label, seen: joined.slice(-220) };
+    if (re.test(bottom) || re.test(joined)) {
+      return { label, seen: joined.slice(-220), selected: selectedLine !== "" && re.test(selectedLine) };
+    }
   }
   return null;
 }
@@ -180,48 +191,67 @@ async function pollAutoEnter() {
       autoEnterState.set(paneId, { seen: "", retries: 0, lastSent: st.lastSent });
     }
   }
-  const now = Date.now();
   for (const p of targets) {
-    const base = { pane: p.pane, terminal: p.terminal, title: p.title || "", status: p.status ?? null };
-    let read;
-    try { read = await hc(["read", p.terminal, "--lines", "30"]); } catch (e) {
-      aeRecord("target", { ...base, decision: "read-threw", error: String(e?.message || e) });
-      continue;
-    }
-    if (read?.code && read.code !== 0) {
-      aeRecord("target", { ...base, decision: "read-failed", code: read.code, stderr: String(read.stderr || "").slice(0, 200) });
-      continue;
-    }
-    const hit = promptKey(read?.stdout || "");
-    const prev = autoEnterState.get(p.pane) || { seen: "", retries: 0, lastSent: 0 };
-    if (!hit) {
-      aeRecord("target", { ...base, decision: "no-prompt", lines: (read?.stdout || "").split(/\r?\n/).length });
-      autoEnterState.set(p.pane, { seen: "", retries: 0, lastSent: prev.lastSent });
-      continue;
-    }
-    const retry = prev.seen === hit.seen && prev.seen !== "";
-    if (retry && prev.retries >= 1) {
-      aeRecord("target", { ...base, decision: "retry-limit", prompt: hit.label });
-      continue;
-    }
-    if (now - prev.lastSent < AUTO_ENTER_COOLDOWN_MS) {
-      aeRecord("target", { ...base, decision: "cooldown", prompt: hit.label, since_last_ms: now - prev.lastSent });
-      continue;
-    }
-    try {
-      const sent = await hc(["send", p.terminal, "y\r"]);
-      if (sent?.code && sent.code !== 0) {
-        aeRecord("target", { ...base, decision: "send-failed", prompt: hit.label, code: sent.code, stderr: String(sent.stderr || "").slice(0, 200) });
-        continue;
-      }
-    } catch (e) {
-      aeRecord("target", { ...base, decision: "send-threw", prompt: hit.label, error: String(e?.message || e) });
-      continue;
-    }
-    aeRecord("target", { ...base, decision: "sent", prompt: hit.label, retry });
-    autoEnterState.set(p.pane, { seen: hit.seen, retries: retry ? 1 : 0, lastSent: Date.now() });
-    notify({ title: "⏎ 已按下", body: hit.label, timeout: 1600 });
+    await tryAutoEnter(p);
   }
+}
+
+async function tryAutoEnter(p) {
+  const now = Date.now();
+  const base = { pane: p.pane, terminal: p.terminal, title: p.title || "", status: p.status ?? null };
+  let read;
+  try { read = await hc(["read", p.terminal, "--lines", "30"]); } catch (e) {
+    aeRecord("target", { ...base, decision: "read-threw", error: String(e?.message || e) });
+    return;
+  }
+  if (read?.code && read.code !== 0) {
+    aeRecord("target", { ...base, decision: "read-failed", code: read.code, stderr: String(read.stderr || "").slice(0, 200) });
+    return;
+  }
+  const hit = promptKey(read?.stdout || "");
+  const prev = autoEnterState.get(p.pane) || { seen: "", retries: 0, lastSent: 0 };
+  if (!hit) {
+    aeRecord("target", { ...base, decision: "no-prompt", lines: (read?.stdout || "").split(/\r?\n/).length });
+    autoEnterState.set(p.pane, { seen: "", retries: 0, lastSent: prev.lastSent });
+    return;
+  }
+  if (!hit.selected) {
+    aeRecord("target", { ...base, decision: "not-selected", prompt: hit.label });
+    return;
+  }
+  const retry = prev.seen === hit.seen && prev.seen !== "";
+  if (retry && prev.retries >= 1) {
+    aeRecord("target", { ...base, decision: "retry-limit", prompt: hit.label });
+    return;
+  }
+  if (now - prev.lastSent < AUTO_ENTER_COOLDOWN_MS) {
+    aeRecord("target", { ...base, decision: "cooldown", prompt: hit.label, since_last_ms: now - prev.lastSent });
+    return;
+  }
+  // Read again just before pressing: the prompt must still be there and still highlighted.
+  let again;
+  try { again = await hc(["read", p.terminal, "--lines", "30"]); } catch (e) {
+    aeRecord("target", { ...base, decision: "recheck-threw", prompt: hit.label, error: String(e?.message || e) });
+    return;
+  }
+  const hit2 = promptKey(again?.stdout || "");
+  if (!hit2 || hit2.label !== hit.label || !hit2.selected) {
+    aeRecord("target", { ...base, decision: "gone-on-recheck", prompt: hit.label, now: hit2 ? hit2.label : null, selected: hit2 ? hit2.selected : null });
+    return;
+  }
+  try {
+    const sent = await hc(["send", p.terminal, "\r"]);
+    if (sent?.code && sent.code !== 0) {
+      aeRecord("target", { ...base, decision: "send-failed", prompt: hit.label, code: sent.code, stderr: String(sent.stderr || "").slice(0, 200) });
+      return;
+    }
+  } catch (e) {
+    aeRecord("target", { ...base, decision: "send-threw", prompt: hit.label, error: String(e?.message || e) });
+    return;
+  }
+  aeRecord("target", { ...base, decision: "sent", prompt: hit.label, key: "enter", retry });
+  autoEnterState.set(p.pane, { seen: hit.seen, retries: retry ? 1 : 0, lastSent: Date.now() });
+  notify({ title: "⏎ 已按下", body: hit.label, timeout: 1600 });
 }
 
 // Auto-enter run log: the last 5 minutes of decisions, rewritten to data/auto-enter-log.json.
