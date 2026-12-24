@@ -8,20 +8,27 @@ Data strategy:
      - %APPDATA%/Cursor/User/globalStorage/state.vscdb
    - If local files did not change (and cache is within fallback TTL), returns
      {"ok": true, "changed": false} in <10ms without network or UI re-render.
-2. Live Cursor RPC (using %APPDATA%/cursor/auth.json accessToken):
+2. Live Cursor RPC with the Cursor CLI's access token, read from auth.dpapi
+   (DPAPI-encrypted) or auth.json (older CLI). The token can live for only one
+   hour, so when it is expired or refused, `agent status` is run once: the CLI
+   renews its own login. The token stays in memory and only goes to api2.cursor.sh.
+   (state.vscdb also has an accessToken, but the API refuses it as stored.)
    - GetMonthlyBillingCycle + GetDailySpendByCategory -> up-to-date monthly/daily/model spend
    - GetFilteredUsageEvents (today 00:00..now) -> every individual AI call today
 3. Offline fallback:
    - If network/auth is unavailable, falls back to local state.vscdb snapshot + usage_cache.json.
 """
 
-import glob
+import base64
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 
@@ -29,7 +36,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(BASE_DIR)), "data", "cursor-usage")
 os.makedirs(DATA_DIR, exist_ok=True)
 CACHE_PATH = os.path.join(DATA_DIR, "usage_cache.json")
-FALLBACK_SYNC_SEC = 1800  # 30 min safety check even if no local file changed
+FALLBACK_SYNC_SEC = 1500  # below the panel's 30 min timer, so every tick really syncs
+LIVE_BUDGET_SEC = 40  # total time for the RPC calls
+RENEW_TIMEOUT_SEC = 60  # `agent status` takes about 20 s; the panel allows 120 s in total
 
 
 def fmt_tokens(tok):
@@ -163,20 +172,111 @@ def read_local_state_metadata():
     return meta
 
 
-def read_cli_access_token():
-    appdata = os.environ.get("APPDATA", "") or os.path.expanduser(r"~\AppData\Roaming")
-    auth_path = os.path.join(appdata, "cursor", "auth.json")
-    if not os.path.exists(auth_path):
-        return None
+class SyncError(Exception):
+    """Live sync failure with a message that is safe to show in the panel."""
+
+
+def appdata_dir():
+    return os.environ.get("APPDATA", "") or os.path.expanduser(r"~\AppData\Roaming")
+
+
+def dpapi_unprotect(blob):
+    """Decrypt a CurrentUser-scope DPAPI blob; works only for the same Windows user."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    buf = ctypes.create_string_buffer(blob, len(blob))
+    src = Blob(len(blob), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out = Blob()
+    ui_forbidden = 0x1
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(src), None, None, None, None, ui_forbidden, ctypes.byref(out)
+    ):
+        raise SyncError(f"DPAPI 解密失敗 ({ctypes.get_last_error()})")
     try:
-        with open(auth_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data.get("accessToken") or None
-    except Exception:
+        return ctypes.string_at(out.data, out.size)
+    finally:
+        kernel32.LocalFree(ctypes.cast(out.data, ctypes.c_void_p))
+
+
+def read_cli_dpapi_token():
+    path = os.path.join(appdata_dir(), "cursor", "auth.dpapi")
+    if not os.path.exists(path):
         return None
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if data.get("version") != 1:
+        raise SyncError("auth.dpapi 版本不支援")
+    secret = json.loads(dpapi_unprotect(base64.b64decode(data["dpapi"])).decode("utf-8"))
+    return secret.get("accessToken") or None
 
 
-def rpc_call(token, method, body):
+def read_cli_json_token():
+    path = os.path.join(appdata_dir(), "cursor", "auth.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f).get("accessToken") or None
+
+
+def read_cli_token():
+    return read_cli_dpapi_token() or read_cli_json_token()
+
+
+def renew_cli_login():
+    """Let the Cursor CLI renew its own stored token."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    exe = os.path.join(local, "cursor-agent", "agent.cmd")
+    if not os.path.exists(exe):
+        exe = shutil.which("agent")
+    if not exe:
+        raise SyncError("找不到 Cursor CLI (agent)，無法更新登入")
+    proc = subprocess.Popen(
+        [exe, "status"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        code = proc.wait(timeout=RENEW_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        # agent.cmd starts child processes, so end the whole tree.
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        raise SyncError("Cursor CLI 更新登入逾時")
+    if code != 0:
+        raise SyncError(f"Cursor CLI 無法執行 (代碼 {code})，請在終端機執行 agent status 查看")
+
+
+def token_expired(token):
+    """True only when the token is a JWT that has expired or will within a minute."""
+    try:
+        part = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        return float(claims["exp"]) <= time.time() + 60
+    except Exception:
+        return False
+
+
+def describe_error(e):
+    """Short reason for the panel. Never includes file contents or tokens."""
+    if isinstance(e, SyncError):
+        return str(e)
+    if isinstance(e, urllib.error.HTTPError):
+        return f"登入被拒 (HTTP {e.code})" if e.code in (401, 403) else f"伺服器錯誤 (HTTP {e.code})"
+    if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return "網路連線失敗"
+    return f"讀取失敗 ({type(e).__name__})"
+
+
+def rpc_call(token, method, body, deadline):
     req = urllib.request.Request(
         f"https://api2.cursor.sh/aiserver.v1.DashboardService/{method}",
         data=json.dumps(body).encode("utf-8"),
@@ -188,8 +288,78 @@ def rpc_call(token, method, body):
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(2):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise SyncError("同步逾時")
+        try:
+            with urllib.request.urlopen(req, timeout=min(10, left)) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if attempt or (e.code < 500 and e.code != 429):
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt:
+                raise
+        time.sleep(1)
+
+
+def fetch_live(token, team_id, user_id, snapshot, deadline):
+    """Everything the panel needs from one token, or an exception. Never partial."""
+    cycle = rpc_call(token, "GetMonthlyBillingCycle", {}, deadline)
+    start_ms = int(cycle.get("startDateEpochMillis") or 0)
+    end_ms = int(cycle.get("endDateEpochMillis") or 0)
+    if not (start_ms and end_ms) and snapshot:
+        start_ms = int(snapshot.get("periodStartMs") or 0)
+        end_ms = int(snapshot.get("periodEndMs") or 0)
+    if not (start_ms and end_ms and start_ms <= time.time() * 1000 < end_ms):
+        raise SyncError("找不到目前的帳單週期")
+
+    spend = rpc_call(token, "GetDailySpendByCategory", {
+        "teamId": team_id,
+        "userId": user_id,
+        "periodStartMs": str(start_ms),
+        "periodEndMs": str(end_ms),
+        "groupBy": "MODEL",
+        "spendType": "ALL",
+    }, deadline)
+    summary, calls = fetch_today_calls(token, team_id, user_id, load_chat_titles(), deadline)
+    return {
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "daily_spend": spend.get("dailySpend") or [],
+        "limit_cents": int(spend.get("effectiveLimitCents") or 65000),
+        "today_summary": summary,
+        "today_calls": calls,
+    }
+
+
+def sync_live(team_id, user_id, snapshot):
+    """Returns (live, error). Renews the CLI login at most once."""
+    if not team_id or not user_id:
+        return None, "找不到 Cursor 團隊或使用者 ID，請開啟 Cursor 並登入"
+
+    def fetch(token):
+        return fetch_live(token, team_id, user_id, snapshot, time.monotonic() + LIVE_BUDGET_SEC)
+
+    try:
+        try:
+            token = read_cli_token()
+        except Exception:
+            token = None  # unreadable store: the CLI may rewrite it
+        if token and not token_expired(token):
+            try:
+                return fetch(token), None
+            except urllib.error.HTTPError as e:
+                if e.code not in (401, 403):
+                    raise
+        renew_cli_login()
+        token = read_cli_token()
+        if not token or token_expired(token):
+            raise SyncError("Cursor CLI 未登入，請在終端機執行 agent login")
+        return fetch(token), None
+    except Exception as e:
+        return None, describe_error(e)
 
 
 def build_models_and_daily(daily_spend):
@@ -278,7 +448,7 @@ def build_models_and_daily(daily_spend):
     return total_cents, models_list, daily_list
 
 
-def fetch_today_calls(token, team_id, user_id, chat_titles):
+def fetch_today_calls(token, team_id, user_id, chat_titles, deadline):
     now_dt = datetime.now()
     today_start = datetime(now_dt.year, now_dt.month, now_dt.day, 0, 0, 0)
     start_ms = int(today_start.timestamp() * 1000)
@@ -297,7 +467,7 @@ def fetch_today_calls(token, team_id, user_id, chat_titles):
             "endDate": str(end_ms),
             "page": page,
             "pageSize": page_size,
-        })
+        }, deadline)
         batch = res.get("usageEventsDisplay") or res.get("usageEvents") or []
         total_count = int(res.get("totalUsageEventsCount") or len(batch))
         all_events.extend(batch)
@@ -397,11 +567,25 @@ def load_cache():
 
 
 def save_cache(payload):
+    """Atomic write: other mods read this file, so they must never see half of it."""
+    tmp = f"{CACHE_PATH}.{os.getpid()}.tmp"
     try:
-        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
-    except Exception:
-        pass
+        for attempt in range(5):
+            try:
+                os.replace(tmp, CACHE_PATH)
+                return
+            except PermissionError:  # a reader has the file open
+                if attempt == 4:
+                    raise
+                time.sleep(0.1)
+    except OSError as e:
+        print(f"usage cache not saved: {e}", file=sys.stderr)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def compute_data_signature(payload):
@@ -410,7 +594,7 @@ def compute_data_signature(payload):
     calls = payload.get("today_calls", [])
     latest_id = calls[0]["id"] if calls else ""
     latest_ts = calls[0]["ts_ms"] if calls else 0
-    raw = f"{q.get('spent')}|{q.get('limit')}|{ts.get('count')}|{ts.get('charged_cents')}|{latest_id}|{latest_ts}"
+    raw = f"{ts.get('date')}|{q.get('spent')}|{q.get('limit')}|{ts.get('count')}|{ts.get('charged_cents')}|{latest_id}|{latest_ts}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -449,9 +633,13 @@ def get_cursor_usage_details(if_changed=False, force=False):
             }
 
     meta = read_local_state_metadata()
-    token = read_cli_access_token()
     team_id = meta.get("team_id")
     user_id = meta.get("user_id")
+    if cached and (cached.get("account") or {}).get("email") == meta["email"]:
+        # Cursor's snapshot can disappear; the ids of the same account do not change.
+        ids = cached.get("ids") or {}
+        team_id = team_id or ids.get("team_id")
+        user_id = user_id or ids.get("user_id")
 
     p_start_ms = None
     p_end_ms = None
@@ -471,37 +659,15 @@ def get_cursor_usage_details(if_changed=False, force=False):
     }
     today_calls = []
     source_mode = "offline"
-    sync_error = None
-
-    # Try Live RPC first if CLI token and team/user ids are available
-    if token and team_id and user_id:
-        try:
-            cycle_res = rpc_call(token, "GetMonthlyBillingCycle", {})
-            p_start_ms = int(cycle_res.get("startDateEpochMillis") or 0)
-            p_end_ms = int(cycle_res.get("endDateEpochMillis") or 0)
-
-            if not p_start_ms and meta.get("snapshot"):
-                p_start_ms = meta["snapshot"].get("periodStartMs")
-                p_end_ms = meta["snapshot"].get("periodEndMs")
-
-            if p_start_ms and p_end_ms:
-                spend_res = rpc_call(token, "GetDailySpendByCategory", {
-                    "teamId": team_id,
-                    "userId": user_id,
-                    "periodStartMs": str(p_start_ms),
-                    "periodEndMs": str(p_end_ms),
-                    "groupBy": "MODEL",
-                    "spendType": "ALL",
-                })
-                daily_spend = spend_res.get("dailySpend") or []
-                limit_cents = int(spend_res.get("effectiveLimitCents") or 65000)
-
-            chat_titles = load_chat_titles()
-            today_summary, today_calls = fetch_today_calls(token, team_id, user_id, chat_titles)
-            fetched_at_ms = now_ts * 1000
-            source_mode = "live"
-        except Exception as e:
-            sync_error = str(e)
+    live, sync_error = sync_live(team_id, user_id, meta.get("snapshot"))
+    if live:
+        p_start_ms = live["start_ms"]
+        p_end_ms = live["end_ms"]
+        daily_spend = live["daily_spend"]
+        limit_cents = live["limit_cents"]
+        today_summary = live["today_summary"]
+        today_calls = live["today_calls"]
+        source_mode = "live"
 
     # Live RPC failed or unavailable. Use the last live payload when it is newer
     # than Cursor's local snapshot. Never combine quota from one source with
@@ -559,6 +725,7 @@ def get_cursor_usage_details(if_changed=False, force=False):
         "changed": True,
         "source_mode": source_mode,
         "sync_warning": sync_error,
+        "ids": {"team_id": team_id, "user_id": user_id},
         "local_sig": local_sig,
         "synced_ts": now_ts,
         "account": {
@@ -596,25 +763,26 @@ def get_cursor_usage_details(if_changed=False, force=False):
     data_sig = compute_data_signature(payload)
     payload["data_sig"] = data_sig
 
+    # Only a live result may replace the cache: a stored offline snapshot would
+    # destroy the last good data and delay the next real sync.
+    if source_mode != "live":
+        return payload
+    save_cache(payload)
+
     if if_changed and not force and cached and cached.get("data_sig") == data_sig:
-        # Update local_sig & synced_ts in cache so we don't re-hit RPC next tick
-        cached["local_sig"] = local_sig
-        cached["synced_ts"] = now_ts
-        if source_mode == "live":
-            cached["data_ts_ms"] = fetched_at_ms
-        save_cache(cached)
         return {
             "ok": True,
             "changed": False,
             "skip_reason": "same_data",
+            "fetched_at": payload["fetched_at"],
+            "data_ts_ms": payload["data_ts_ms"],
             "checked_at": datetime.fromtimestamp(now_ts).strftime("%H:%M:%S"),
         }
-
-    save_cache(payload)
     return payload
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     if_changed = "--if-changed" in sys.argv
     force = "--force" in sys.argv
     print(json.dumps(get_cursor_usage_details(if_changed=if_changed, force=force), ensure_ascii=False))

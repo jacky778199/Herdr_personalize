@@ -133,6 +133,18 @@ function isModelUsed(feeModelName, usedModels) {
   });
 }
 
+const STALE_MS = 2 * 60 * 60 * 1000;
+const RETRY_MIN_MS = 2 * 60 * 1000;
+const RETRY_MAX_MS = 30 * 60 * 1000;
+
+// 資料不是最新時回傳原因，否則回傳 null
+function staleReason(d) {
+  if (!d) return null;
+  if (d.source_mode !== "live") return d.sync_warning || "無法連線到 Cursor";
+  const ts = Number(d.data_ts_ms || 0);
+  return ts > 0 && Date.now() - ts > STALE_MS ? "超過 2 小時沒有成功同步" : null;
+}
+
 export default class CursorUsagePanel extends View {
   init(_props, cx) {
     this.data = null;
@@ -149,6 +161,8 @@ export default class CursorUsagePanel extends View {
     this.showHiddenFees = false;
 
     this._lastSyncMs = 0;
+    this._retryMs = RETRY_MIN_MS;
+    this._retryPending = false;
     this._debouncePending = false;
     this._watching = false;
     this._watchGen = 0;
@@ -304,7 +318,8 @@ export default class CursorUsagePanel extends View {
       prev.formatted === next.formatted &&
       prev.percent === next.percent &&
       prev.day_num === next.day_num &&
-      prev.time_percent === next.time_percent
+      prev.time_percent === next.time_percent &&
+      prev.source_mode === next.source_mode
     ) {
       return;
     }
@@ -356,6 +371,24 @@ export default class CursorUsagePanel extends View {
     setShared("cursor.sessionStats", { sig, by_id: byId, by_title: byTitle });
   }
 
+  // 失敗後提早重試 (2、4、8… 最多 30 分鐘)，成功就重設
+  scheduleRetry(cx, failed) {
+    if (!failed) {
+      this._retryMs = RETRY_MIN_MS;
+      return;
+    }
+    if (this._retryPending || checking()) return;
+    this._retryPending = true;
+    const wait = this._retryMs;
+    this._retryMs = Math.min(wait * 2, RETRY_MAX_MS);
+    cx.timer.after(wait, (cx) => {
+      this._retryPending = false;
+      if (this.error || (this.data && this.data.source_mode !== "live")) {
+        this.refresh(cx, { ifChanged: true, quiet: true });
+      }
+    });
+  }
+
   refresh(cx, { ifChanged = false, force = false, quiet = false } = {}) {
     if (this.loading) return;
     this.loading = true;
@@ -370,14 +403,26 @@ export default class CursorUsagePanel extends View {
         if (force) args.push("--force");
         else if (ifChanged) args.push("--if-changed");
 
-        const res = await exec("python", args, { timeout: 15000 });
+        const res = await exec("python", args, { timeout: 120000 });
         this._lastSyncMs = Date.now();
         if (res.code === 0 && res.stdout.trim()) {
           const parsed = JSON.parse(res.stdout.trim());
           if (parsed.ok) {
             if (parsed.changed === false) {
               this.lastCheckedAt = parsed.checked_at ?? this.lastCheckedAt;
-              // 資料完全沒變：靜默結束，不重新渲染列表
+              // 數字沒變：不重畫列表，但要更新同步時間並清掉先前的失敗狀態
+              if (parsed.data_ts_ms && this.data) {
+                const wasStale = Boolean(staleReason(this.data));
+                this.data = {
+                  ...this.data,
+                  source_mode: "live",
+                  sync_warning: null,
+                  fetched_at: parsed.fetched_at,
+                  data_ts_ms: parsed.data_ts_ms,
+                };
+                this.publishLiveQuota(this.data);
+                if (wasStale) shouldNotify = true;
+              }
             } else {
               this.data = parsed;
               this.error = null;
@@ -399,6 +444,7 @@ export default class CursorUsagePanel extends View {
         shouldNotify = true;
       } finally {
         this.loading = false;
+        this.scheduleRetry(cx, Boolean(this.error) || (this.data && this.data.source_mode !== "live"));
         if (shouldNotify) cx.notify();
       }
     });
@@ -964,6 +1010,7 @@ export default class CursorUsagePanel extends View {
     }
     const t = theme();
     const d = this.data;
+    const stale = staleReason(d);
     const quota = d?.quota ?? { spent: 0, spent_str: "$0.00", limit: 650, limit_str: "$650", percent: 0, remaining_str: "$650.00", daily_avg_str: "$0.00" };
     const cycle = d?.cycle ?? { start: "", end: "", days_passed: 0, days_total: 30, time_percent: 0 };
     const account = d?.account ?? { email: "", team: "Supermicro", membership: "Enterprise" };
@@ -1361,6 +1408,19 @@ export default class CursorUsagePanel extends View {
                     .bg(t.surface)
                     .text_color(t.dim)
                     .child(`無法讀取用量資料: ${this.error}`)
+                )
+              )
+              .when(Boolean(stale) && !this.error, (el) =>
+                el.child(
+                  v_flex()
+                    .p(9)
+                    .gap(3)
+                    .rounded(7)
+                    .bg("#f59e0b20")
+                    .border(1)
+                    .border_color("#f59e0b55")
+                    .child(div().font_semibold().text_size(11.5).text_color("#f59e0b").child(`這是 ${d?.fetched_at ?? "–"} 的舊資料`))
+                    .child(div().text_size(10.5).text_color(t.muted).child(String(stale)))
                 )
               )
               // Tab 0: Today's Per-Call Details
@@ -1987,7 +2047,7 @@ export default class CursorUsagePanel extends View {
                   : d?.source_mode === "live"
                     ? "每30分檢查 · 手動↻"
                     : d?.source_mode === "cache"
-                      ? `同步失敗 · 顯示上次資料${d?.sync_warning ? ` (${String(d.sync_warning).slice(0, 60)})` : ""}`
+                      ? "同步失敗 · 顯示上次資料"
                       : "離線快照 · state.vscdb"
             )
           )
