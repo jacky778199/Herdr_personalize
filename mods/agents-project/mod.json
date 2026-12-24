@@ -1,8 +1,0 @@
-{
-  "place": "none",
-  "title": "Agents",
-  "cloned_from": {
-    "name": "agents-live",
-    "version": "0.1.14"
-  }
-}

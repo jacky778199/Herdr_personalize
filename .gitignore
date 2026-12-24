@@ -12,12 +12,9 @@
 !layouts/
 layouts/*
 !layouts/main-plus.json
-!layouts/main-plus-agents_improve.json
 !mods/
 mods/*
 
-!mods/agent-inspector/
-!mods/agent-inspector/**
 !mods/cursor-usage/
 !mods/cursor-usage/**
 mods/cursor-usage/usage_cache.json
@@ -26,14 +23,8 @@ mods/cursor-usage/model_fees_cache.json
 !mods/git-graph/**
 !mods/issue-panel/
 !mods/issue-panel/**
-!mods/agents-edited/
-!mods/agents-edited/**
-!mods/agents-live/
-!mods/agents-live/**
 !mods/agents-screen/
 !mods/agents-screen/**
-!mods/machine-add-edited/
-!mods/machine-add-edited/**
 !mods/pane-screen/
 !mods/pane-screen/**
 !mods/spaces-plus/
@@ -54,8 +45,6 @@ mods/cursor-usage/model_fees_cache.json
 !mods/worklog/**
 !mods/note/
 !mods/note/**
-!mods/agents-project/
-!mods/agents-project/**
 !mods/files-plus/
 !mods/files-plus/**
 !mods/toolbox/

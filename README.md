@@ -5,7 +5,7 @@ Custom Herdr Desktop mods and `main-plus` layout, including:
 - **`cursor-usage`**: Right-side panel for Cursor billing cycle quota, per-model breakdown, daily Top-3 + Others stacked bar, official Cursor model fee list, today's per-call details (with Cache Read hit rate), and usage analytics charts.
 - **`workspace-chrome-plus`**: Sidebar footer with live Cursor quota integration.
 - **`tabs-timer`**: Top tab bar with panel toggles (Files, Changes, Inspector, Git, Usage).
-- **`agent-inspector`**, **`git-graph`**, **`agents-screen`**, **`pane-screen`**, **`spaces-plus`**, **`task-flow`**, **`task-notes`**, **`tmux-prefix`**, **`workspace-status-plus`**, etc.
+- **`git-graph`**, **`agents-screen`**, **`pane-screen`**, **`spaces-plus`**, **`workspace-chrome-plus`**, **`workspace-status-plus`**, **`tabs-timer`**, **`resume-restore`**, **`files-plus`**, **`worklog`**, **`note`**, **`issue-panel`**, **`task-flow`**, **`task-notes`**, **`tmux-prefix`**, **`toolbox`**, etc.
 
 ## One-Line Install (Windows PowerShell)
 
@@ -20,5 +20,5 @@ This will:
 ## Requirements
 
 - [Herdr](https://herdr.dev) installed
-- Python 3 in `PATH` (used by `cursor-usage` and `agent-inspector` scripts)
+- Python 3 in `PATH` (used by `cursor-usage` and `worklog` scripts)
 - Cursor Desktop / Cursor CLI logged in on the machine (for live usage sync)
