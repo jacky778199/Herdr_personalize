@@ -12,6 +12,7 @@
 !layouts/
 layouts/*
 !layouts/main-plus.json
+!layouts/main-plus-agents_improve.json
 !mods/
 mods/*
 
@@ -53,6 +54,14 @@ mods/cursor-usage/model_fees_cache.json
 !mods/worklog/**
 !mods/note/
 !mods/note/**
+!mods/agents-project/
+!mods/agents-project/**
+!mods/files-plus/
+!mods/files-plus/**
+!mods/toolbox/
+!mods/toolbox/**
+!mods/toolbox-settings/
+!mods/toolbox-settings/**
 
 mods/**/jsconfig.json
 mods/**/gpui-kit.d.ts
